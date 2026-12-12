@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@600;700;800&display=swap" rel="stylesheet" />
-  <script defer src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <script defer src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js" onload="try{if(window.lucide)lucide.createIcons()}catch(e){}"></script>
   <style>
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body { background: #0d0c09; background-image: radial-gradient(ellipse at top, rgba(250, 204, 21, 0.14), transparent 55%); background-attachment: fixed; color: #fafaf9; font-family: 'Inter', system-ui, sans-serif; overflow-x: hidden; }
@@ -20,6 +20,7 @@
     button { min-height: 44px; }
     .btn-sm { min-height: 36px; }
     .btn-xs { min-height: 30px; }
+    .btn-icon-xs { min-height: 20px; }
     .app-h { height: 100vh; height: 100dvh; }
     .app-min-h { min-height: 100vh; min-height: 100dvh; }
     .modal-max-h { max-height: 88vh; max-height: 88dvh; }
@@ -38,7 +39,7 @@
   <script>
     window.onerror = function(msg) {
       var el = document.getElementById('appShell');
-      if (el && !el.innerHTML.trim()) {
+      if (el && (!el.innerHTML.trim() || el.innerHTML.indexOf('Loading IPL Mega Auction') !== -1)) {
         el.innerHTML = '<div style="padding:20px;color:#facc15;font-family:sans-serif;font-size:13px"><strong>App load error:</strong> ' + String(msg) + '<br><br><button onclick="location.reload()" style="padding:10px 16px;background:#facc15;color:#111;border:0;border-radius:10px;font-weight:800">Reload</button></div>';
       }
     };
@@ -3908,7 +3909,7 @@ function renderLobby() {
                     <span class="text-[10px] font-medium truncate w-full text-center">${t.short}</span>
                     ${isHostTeam ? '<span class="text-[9px] font-bold text-emerald-400">HOST</span>' : isMine ? '<span class="text-[9px] font-bold text-yellow-400">YOU</span>' : takenOther ? `<span class="text-[9px] font-semibold text-zinc-300 truncate w-full text-center">${(ts.ownerName || 'TAKEN').slice(0, 7)}</span>` : ''}
                   </button>
-                  ${isHost() && takenOther ? `<button data-kick="${ts.ownerCid}" title="Kick ${ts.ownerName || 'player'}" class="kick-btn absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-red-600 text-white text-[10px] font-black flex items-center justify-center shadow border border-[#0d0c09]">✕</button>` : ''}
+                  ${isHost() && takenOther ? `<button data-kick="${ts.ownerCid}" title="Kick ${ts.ownerName || 'player'}" class="kick-btn btn-icon-xs absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-red-600 text-white text-[10px] font-black flex items-center justify-center shadow border border-[#0d0c09]">✕</button>` : ''}
                 </div>
               `;
             }).join('')}
@@ -4059,21 +4060,21 @@ function renderAuction() {
   return `
     <div class="flex flex-col app-h overflow-hidden relative">
       <!-- Top Bar -->
-      <div class="px-3 py-2 border-b border-[#262217] flex items-center justify-between shrink-0">
-        <div class="flex items-center gap-2">
-          <span class="mono font-extrabold text-sm text-emerald-400">${room.code}</span>
-          <span class="px-2 py-0.5 rounded-full bg-[#13110c] border border-[#332d1e] text-[11px] font-bold flex items-center gap-1">
-            <span class="w-2 h-2 rounded-full bg-emerald-400"></span>${room.members.length}/10
+      <div class="px-2.5 py-2 border-b border-[#262217] flex items-center justify-between gap-1 shrink-0">
+        <div class="flex items-center gap-1.5 min-w-0">
+          <span class="mono font-extrabold text-xs text-emerald-400">${room.code}</span>
+          <span class="px-1.5 py-0.5 rounded-full bg-[#13110c] border border-[#332d1e] text-[10px] font-bold flex items-center gap-1 shrink-0">
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>${room.members.length}/10
           </span>
         </div>
-        <div class="flex items-center gap-1">
-          <button id="aucWaBtn" title="WhatsApp Share" class="btn-sm w-8 rounded-xl bg-emerald-600 text-white flex items-center justify-center"><i data-lucide="message-circle" class="w-3.5 h-3.5"></i></button>
-          <button id="aucSoundBtn" title="Sound" class="btn-sm w-8 rounded-xl bg-[#13110c] border border-[#332d1e] text-emerald-400 flex items-center justify-center"><i data-lucide="${ui.soundOn ? 'volume-2' : 'volume-x'}" class="w-3.5 h-3.5"></i></button>
-          <button id="aucRulesBtn" title="Rules" class="btn-sm w-8 rounded-xl bg-[#13110c] border border-[#332d1e] text-zinc-300 flex items-center justify-center"><i data-lucide="help-circle" class="w-3.5 h-3.5"></i></button>
-          <button id="aucH2HBtn" title="Head-to-Head (Unlocks at 18 players)" class="btn-sm px-2 rounded-xl border text-[11px] font-extrabold ${canOpenH2H().ok ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300' : 'bg-[#13110c] border-[#332d1e] text-zinc-500'}">H2H</button>
-          ${isHost() ? `<button id="endAuctionTopBtn" class="btn-sm px-2 rounded-xl bg-red-600 text-white text-[11px] font-extrabold">End</button>` : ''}
-          ${isHost() ? `<button id="hostMenuBtn" class="btn-sm px-2 rounded-xl bg-yellow-900/40 border border-yellow-500/40 text-yellow-200 text-[11px] font-bold">Host</button>` : ''}
-          <button id="aucHomeBtn" title="Home" class="btn-sm w-8 rounded-xl bg-[#13110c] border border-[#332d1e] text-zinc-300 flex items-center justify-center"><i data-lucide="home" class="w-3.5 h-3.5"></i></button>
+        <div class="flex items-center gap-1 shrink-0">
+          <button id="aucWaBtn" title="WhatsApp Share" class="btn-xs w-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center"><i data-lucide="message-circle" class="w-3.5 h-3.5"></i></button>
+          <button id="aucSoundBtn" title="Sound" class="btn-xs w-7 rounded-lg bg-[#13110c] border border-[#332d1e] text-emerald-400 flex items-center justify-center"><i data-lucide="${ui.soundOn ? 'volume-2' : 'volume-x'}" class="w-3.5 h-3.5"></i></button>
+          <button id="aucRulesBtn" title="Rules" class="btn-xs w-7 rounded-lg bg-[#13110c] border border-[#332d1e] text-zinc-300 flex items-center justify-center"><i data-lucide="help-circle" class="w-3.5 h-3.5"></i></button>
+          <button id="aucH2HBtn" title="Head-to-Head (Unlocks at 18 players)" class="btn-xs px-1.5 rounded-lg border text-[10px] font-extrabold ${canOpenH2H().ok ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300' : 'bg-[#13110c] border-[#332d1e] text-zinc-500'}">H2H</button>
+          ${isHost() ? `<button id="endAuctionTopBtn" class="btn-xs px-1.5 rounded-lg bg-red-600 text-white text-[10px] font-extrabold">End</button>` : ''}
+          ${isHost() ? `<button id="hostMenuBtn" class="btn-xs px-1.5 rounded-lg bg-yellow-900/40 border border-yellow-500/40 text-yellow-200 text-[10px] font-bold">Host</button>` : ''}
+          <button id="aucHomeBtn" title="Home" class="btn-xs w-7 rounded-lg bg-[#13110c] border border-[#332d1e] text-zinc-300 flex items-center justify-center"><i data-lucide="home" class="w-3.5 h-3.5"></i></button>
         </div>
       </div>
 
@@ -4263,12 +4264,9 @@ function renderAuction() {
                             <span class="truncate">${t.emoji} ${t.short}</span>
                             ${isMine ? '<span class="px-1.5 py-0.5 rounded bg-yellow-400 text-zinc-950 text-[9px] font-black">YOU</span>' : ''}
                             ${ts.ownerCid === room.hostCid ? '<span class="px-1.5 py-0.5 rounded bg-yellow-900/60 text-yellow-200 text-[9px]">HOST</span>' : ''}
-                            ${ts.ownerCid ? (isMemberOnline(ts.ownerCid)
-                              ? '<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 text-[9px] font-bold"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>Online</span>'
-                              : '<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 text-[9px] font-bold"><span class="w-1.5 h-1.5 rounded-full bg-zinc-500"></span>Offline</span>')
-                              : (room.aiBots ? '<span class="px-1.5 py-0.5 rounded bg-[#272318] text-zinc-300 text-[9px]">AI</span>' : '')}
+                            ${!ts.ownerCid && room.aiBots ? '<span class="px-1.5 py-0.5 rounded bg-[#272318] text-zinc-300 text-[9px]">AI</span>' : ''}
                           </div>
-                          <div class="text-[11px] text-zinc-400 truncate">${ownerLabel} · ${squad.length}/25 · ${os}/8 OS · ${ts.rtmLeft} RTM</div>
+                          <div class="text-[11px] text-zinc-400 truncate">${ownerLabel}${ts.ownerCid ? (isMemberOnline(ts.ownerCid) ? ' · <span class="text-emerald-400 font-semibold">● Online</span>' : ' · <span class="text-zinc-500">● Offline</span>') : ''} · ${squad.length}/25 · ${os}/8 OS · ${ts.rtmLeft} RTM</div>
                         </div>
                       </div>
                       <div class="text-right shrink-0 ml-2">
@@ -4277,7 +4275,7 @@ function renderAuction() {
                       </div>
                     </button>
                     ${isHost() && ts.ownerCid && ts.ownerCid !== CLIENT_ID ? `
-                      <button data-kick="${ts.ownerCid}" class="kick-btn shrink-0 mr-2.5 px-2.5 py-1.5 rounded-lg bg-red-600/20 border border-red-500/50 text-red-400 text-[10px] font-extrabold">Kick</button>
+                      <button data-kick="${ts.ownerCid}" class="kick-btn btn-xs shrink-0 mr-2.5 px-2.5 py-1 rounded-lg bg-red-600/20 border border-red-500/50 text-red-400 text-[10px] font-extrabold">Kick</button>
                     ` : ''}
                   </div>
                   ${exp ? `

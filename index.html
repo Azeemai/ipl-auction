@@ -817,8 +817,12 @@ function connectChannel(code) {
 // ============================================================
 // ONLINE MULTIPLAYER SYNC (Firebase Realtime Database REST)
 // ============================================================
-let onlineDbUrl = '';
-try { onlineDbUrl = (localStorage.getItem('ipl_mega_fb_url') || '').replace(/\/+$/, ''); } catch (e) {}
+const DEFAULT_ONLINE_DB_URL = 'https://reprt2026-default-rtdb.firebaseio.com';
+let onlineDbUrl = DEFAULT_ONLINE_DB_URL;
+try {
+  const savedDb = localStorage.getItem('ipl_mega_fb_url');
+  if (savedDb !== null) onlineDbUrl = savedDb.replace(/\/+$/, '');
+} catch (e) {}
 let cloudPollTimer = null;
 let cloudPushInFlight = false;
 let cloudPushPending = false;
@@ -841,8 +845,8 @@ function setOnlineDbUrl(raw) {
 
 function buildShareUrl(code) {
   const base = `${window.location.origin}${window.location.pathname}`;
-  if (onlineDbUrl) return `${base}?room=${encodeURIComponent(code)}&db=${encodeURIComponent(onlineDbUrl)}`;
-  return `${base}#room=${encodeURIComponent(code)}`;
+  if (onlineDbUrl && onlineDbUrl !== DEFAULT_ONLINE_DB_URL) return `${base}?room=${encodeURIComponent(code)}&db=${encodeURIComponent(onlineDbUrl)}`;
+  return `${base}?room=${encodeURIComponent(code)}`;
 }
 
 async function fbFetch(path, opts = {}) {
@@ -4431,30 +4435,25 @@ const paramRoom = urlParams.get('room') || (window.location.hash.startsWith('#ro
 if (paramRoom) joinRoomByCode(paramRoom);
 setInterval(() => { if (room && pruneChat(room)) { saveRoomToStorage(room); render(); } }, 15000);
 render();
-<script type="module">
-  // Import the functions you need from the SDKs you need
-  import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.0/firebase-app.js";
-  import { getAnalytics } from "https://www.gstatic.com/firebasejs/13.5.0/firebase-analytics.js";
-  // TODO: Add SDKs for Firebase products that you want to use
-  // https://firebase.google.com/docs/web/setup#available-libraries
-
-  // Your web app's Firebase configuration
-  // For Firebase JS SDK v7.20.0 and later, measurementId is optional
-  const firebaseConfig = {
-    apiKey: "AIzaSyA6lJx121e5yYpTH79iRVJGpQuBgx-4x6w",
-    authDomain: "reprt2026.firebaseapp.com",
-    databaseURL: "https://reprt2026-default-rtdb.firebaseio.com",
-    projectId: "reprt2026",
-    storageBucket: "reprt2026.firebasestorage.app",
-    messagingSenderId: "376557280918",
-    appId: "1:376557280918:web:5b0d359e236f2148326cb7",
-    measurementId: "G-GLJX8FQKCT"
-  };
-
-  // Initialize Firebase
-  const app = initializeApp(firebaseConfig);
-  const analytics = getAnalytics(app);
 </script>
+
+<script type="module">
+  try {
+    const { initializeApp } = await import("https://www.gstatic.com/firebasejs/13.5.0/firebase-app.js");
+    const { getAnalytics } = await import("https://www.gstatic.com/firebasejs/13.5.0/firebase-analytics.js");
+    const firebaseConfig = {
+      apiKey: "AIzaSyA6lJx121e5yYpTH79iRVJGpQuBgx-4x6w",
+      authDomain: "reprt2026.firebaseapp.com",
+      databaseURL: "https://reprt2026-default-rtdb.firebaseio.com",
+      projectId: "reprt2026",
+      storageBucket: "reprt2026.firebasestorage.app",
+      messagingSenderId: "376557280918",
+      appId: "1:376557280918:web:5b0d359e236f2148326cb7",
+      measurementId: "G-GLJX8FQKCT"
+    };
+    const app = initializeApp(firebaseConfig);
+    getAnalytics(app);
+  } catch (e) {}
 </script>
 </body>
 </html>

@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@600;700;800&display=swap" rel="stylesheet" />
-  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <script defer src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
   <style>
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body { background: #0d0c09; background-image: radial-gradient(ellipse at top, rgba(250, 204, 21, 0.14), transparent 55%); background-attachment: fixed; color: #fafaf9; font-family: 'Inter', system-ui, sans-serif; overflow-x: hidden; }
@@ -713,8 +713,10 @@ const MIN_RESERVE_PER_SLOT = 0.30;
 
 function getClientId() {
   try {
-    let cid = sessionStorage.getItem('ipl_mega_cid');
-    if (!cid) { cid = 'U_' + Math.random().toString(36).slice(2, 9); sessionStorage.setItem('ipl_mega_cid', cid); }
+    let cid = localStorage.getItem('ipl_mega_cid') || sessionStorage.getItem('ipl_mega_cid');
+    if (!cid) { cid = 'U_' + Math.random().toString(36).slice(2, 9); }
+    localStorage.setItem('ipl_mega_cid', cid);
+    sessionStorage.setItem('ipl_mega_cid', cid);
     return cid;
   } catch (e) { return 'U_' + Math.random().toString(36).slice(2, 9); }
 }
@@ -729,7 +731,7 @@ let ui = {
   lobbyTab: 'chat', // 'players' | 'chat' | 'settings'
   auctionTab: 'chat', // 'chat' | 'teams' | 'players' | 'settings'
   statsTab: 'up', statsSearch: '', statsRole: 'ALL', chatDraft: '', teamsFilter: 'all', // 'up' | 'sold' | 'unsold'
-  playerName: 'HOST',
+  playerName: '',
   pickedTeamId: 'SRH',
   roomPrivacy: 'private', // 'private' | 'public'
   showMoreOpts: false,
@@ -747,11 +749,8 @@ let room = null;
 let bc = null;
 let timerInterval = null;
 
-// Load saved name / last played
-try {
-  const savedName = localStorage.getItem('ipl_mega_name');
-  if (savedName) ui.playerName = savedName;
-} catch (e) {}
+// Always start with an empty name so every player enters their own name first
+ui.playerName = '';
 
 // ============================================================
 // REALTIME MULTI-TAB SYNC (BroadcastChannel + localStorage)
@@ -793,6 +792,7 @@ function normalizeRoomState(r) {
   r.trades = Array.isArray(r.trades) ? r.trades.filter(Boolean) : Object.values(r.trades || {}).filter(Boolean);
   r.bidHistoryStack = Array.isArray(r.bidHistoryStack) ? r.bidHistoryStack.filter(Boolean) : Object.values(r.bidHistoryStack || {}).filter(Boolean);
   r.chat = Array.isArray(r.chat) ? r.chat.filter(Boolean) : Object.values(r.chat || {}).filter(Boolean);
+  r.kickedCids = Array.isArray(r.kickedCids) ? r.kickedCids.filter(Boolean) : Object.values(r.kickedCids || {}).filter(Boolean);
   if (!r.teams || typeof r.teams !== 'object') r.teams = {};
   TEAMS.forEach(t => {
     if (!r.teams[t.id] || typeof r.teams[t.id] !== 'object') {
@@ -813,6 +813,50 @@ let pendingLocalTeamPick = null; // { teamId, until }
 let pendingLocalRetention = null; // { teamId, squad, purse, rtmLeft, until }
 let lastAutoRejoinTs = 0;
 let cloudPollBusy = false;
+let roomPresence = {}; // { [cid]: { ts, offline } }
+let lastPresencePushTs = 0;
+let lastPresenceFetchTs = 0;
+const PRESENCE_ONLINE_MS = 12000;
+
+function isMemberOnline(cid) {
+  if (!cid) return false;
+  if (cid === CLIENT_ID) return true;
+  if (!onlineDbUrl) {
+    const m = room?.members?.find(x => x.cid === cid);
+    return m ? m.online !== false : false;
+  }
+  const p = roomPresence[cid];
+  if (p) return !p.offline && p.ts && (Date.now() - p.ts) < PRESENCE_ONLINE_MS;
+  const m = room?.members?.find(x => x.cid === cid);
+  if (m && typeof m.lastSeen === 'number') return m.online !== false && (Date.now() - m.lastSeen) < PRESENCE_ONLINE_MS;
+  return !!(m && m.online);
+}
+
+function pushPresence(force = false) {
+  if (!onlineDbUrl || !room) return;
+  const now = Date.now();
+  if (!force && (now - lastPresencePushTs) < 3500) return;
+  lastPresencePushTs = now;
+  const name = (ui.playerName || 'Player').trim().slice(0, 18) || 'Player';
+  roomPresence[CLIENT_ID] = { ts: now, offline: false, name };
+  fbFetch(`/rooms/${room.code}/presence/${CLIENT_ID}.json`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ts: now, offline: false, name })
+  }).catch(() => {});
+}
+
+function markPresenceOffline() {
+  if (!onlineDbUrl || !room) return;
+  try {
+    fetch(`${onlineDbUrl}/rooms/${room.code}/presence/${CLIENT_ID}.json`, {
+      method: 'PUT',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ts: 0, offline: true, name: (ui.playerName || 'Player').trim().slice(0, 18) || 'Player' })
+    }).catch(() => {});
+  } catch (e) {}
+}
 
 function loadRoomFromStorage(code) {
   try {
@@ -849,7 +893,7 @@ const DEFAULT_ONLINE_DB_URL = 'https://reprt2026-default-rtdb.firebaseio.com';
 let onlineDbUrl = DEFAULT_ONLINE_DB_URL;
 try {
   const savedDb = localStorage.getItem('ipl_mega_fb_url');
-  if (savedDb !== null) onlineDbUrl = savedDb.replace(/\/+$/, '');
+  if (savedDb && savedDb.trim()) onlineDbUrl = savedDb.trim().replace(/\/+$/, '');
 } catch (e) {}
 let cloudPollTimer = null;
 let cloudPushInFlight = false;
@@ -871,17 +915,28 @@ function setOnlineDbUrl(raw) {
   } catch (e) {}
 }
 
+const PUBLIC_APP_URL = 'https://azeemai.github.io/ipl-auction/';
 function buildShareUrl(code) {
-  const base = `${window.location.origin}${window.location.pathname}`;
+  const loc = window.location;
+  const isPublicHttp = (loc.protocol === 'https:' || loc.protocol === 'http:')
+    && loc.origin && loc.origin !== 'null'
+    && !/usercontent\.goog|localhost|127\.0\.0\.1/i.test(loc.hostname || '');
+  const base = isPublicHttp ? `${loc.origin}${loc.pathname}` : PUBLIC_APP_URL;
   if (onlineDbUrl && onlineDbUrl !== DEFAULT_ONLINE_DB_URL) return `${base}?room=${encodeURIComponent(code)}&db=${encodeURIComponent(onlineDbUrl)}`;
   return `${base}?room=${encodeURIComponent(code)}`;
 }
 
 async function fbFetch(path, opts = {}) {
   if (!onlineDbUrl) return null;
-  const res = await fetch(`${onlineDbUrl}${path}`, opts);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  const ctrl = (typeof AbortController !== 'undefined' && !opts.signal) ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
+  try {
+    const res = await fetch(`${onlineDbUrl}${path}`, ctrl ? { ...opts, signal: ctrl.signal } : opts);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function pushCloudState(r) {
@@ -929,9 +984,28 @@ async function pushCloudChatMsg(msgObj) {
 function applyGuestActionOnHost(act) {
   if (!room || !act || !act.cid) return false;
   const { cid, name, type, payload } = act;
+  if ((room.kickedCids || []).includes(cid)) return false;
   let changed = false;
   if (type === 'join') {
     let mem = room.members.find(m => m.cid === cid);
+    // Allow a player who left/reopened on another tab with the same name to reclaim their offline seat
+    if (!mem && name) {
+      const offlineSame = room.members.find(m => m.cid !== cid && m.name && m.name.toLowerCase() === name.toLowerCase() && !isMemberOnline(m.cid));
+      if (offlineSame) {
+        const oldCid = offlineSame.cid;
+        offlineSame.cid = cid;
+        offlineSame.online = true;
+        offlineSame.name = name;
+        if (offlineSame.teamId && room.teams[offlineSame.teamId]?.ownerCid === oldCid) {
+          room.teams[offlineSame.teamId].ownerCid = cid;
+          room.teams[offlineSame.teamId].ownerName = name;
+        }
+        if (room.hostCid === oldCid) room.hostCid = cid;
+        mem = offlineSame;
+        setLiveEvent({ type: 'sys', text: `${name} rejoined${mem.teamId ? ' as ' + teamById(mem.teamId).short : ''}`, teamId: mem.teamId || undefined, time: nowTime() });
+        changed = true;
+      }
+    }
     const wantTid = payload?.teamId;
     if (!mem) {
       const freeTeam = (wantTid && room.teams[wantTid] && (!room.teams[wantTid].ownerCid || room.teams[wantTid].ownerCid === cid)) ? wantTid : null;
@@ -942,7 +1016,7 @@ function applyGuestActionOnHost(act) {
       room.members.push({ cid, name, teamId: freeTeam, online: true });
       setLiveEvent({ type: 'sys', text: `${name} joined${freeTeam ? ' as ' + teamById(freeTeam).short : ''}`, teamId: freeTeam || undefined, time: nowTime() });
       changed = true;
-    } else {
+    } else if (!changed) {
       mem.online = true; mem.name = name;
       if (!mem.teamId && wantTid && room.teams[wantTid] && !room.teams[wantTid].ownerCid) {
         mem.teamId = wantTid;
@@ -1058,11 +1132,35 @@ function startCloudSync() {
   stopCloudSync();
   if (!onlineDbUrl || !room) return;
   cloudPollBusy = false;
+  roomPresence = {};
+  lastPresencePushTs = 0;
+  lastPresenceFetchTs = 0;
+  pushPresence(true);
   cloudPollTimer = setInterval(async () => {
     if (!onlineDbUrl || !room || cloudPollBusy) return;
     cloudPollBusy = true;
     const code = room.code;
     try {
+      // 0. Heartbeat own presence & refresh all players' online/offline status every ~3s
+      pushPresence(false);
+      let presenceChanged = false;
+      if ((Date.now() - lastPresenceFetchTs) >= 2800) {
+        lastPresenceFetchTs = Date.now();
+        const pObj = await fbFetch(`/rooms/${code}/presence.json`).catch(() => null);
+        if (pObj && typeof pObj === 'object') {
+          roomPresence = pObj;
+          const nowP = Date.now();
+          (room.members || []).forEach(m => {
+            const p = pObj[m.cid];
+            const onlineNow = (m.cid === CLIENT_ID) || (!!p && !p.offline && p.ts && (nowP - p.ts) < PRESENCE_ONLINE_MS);
+            if (m.online !== onlineNow) {
+              m.online = onlineNow;
+              presenceChanged = true;
+            }
+            if (p && p.ts) m.lastSeen = p.ts;
+          });
+        }
+      }
       // 1. Sync unexpired user chats
       const chatObj = await fbFetch(`/rooms/${code}/chat.json`);
       const now = Date.now();
@@ -1094,7 +1192,7 @@ function startCloudSync() {
             fbFetch(`/rooms/${code}/actions/${k}.json`, { method: 'DELETE' }).catch(() => {});
           }
         }
-        if (stateChanged) {
+        if (stateChanged || presenceChanged) {
           broadcastRoom();
           render();
         } else if (chatChanged) {
@@ -1109,6 +1207,15 @@ function startCloudSync() {
         const rawFresh = await fbFetch(`/rooms/${code}/state.json`);
         if (rawFresh && rawFresh.code === code) {
           const fresh = normalizeRoomState(rawFresh);
+          if ((fresh.kickedCids || []).includes(CLIENT_ID)) {
+            stopLocalTimerTick();
+            stopCloudSync();
+            room = null;
+            ui.screen = 'start';
+            showToast('You were removed from the room by the Host', 'warn');
+            render();
+            return;
+          }
           fresh.chat = cloudMsgs;
           // Preserve guest membership & recent optimistic team pick while host processes action
           const nowMs = Date.now();
@@ -1171,13 +1278,14 @@ function startCloudSync() {
             && JSON.stringify(fresh.rtmPending || null) === JSON.stringify(room.rtmPending || null)
             && (fresh.members?.length === room.members?.length);
           const substantiveChanged = stripHeartbeatFields(fresh) !== stripHeartbeatFields(room);
-          if (substantiveChanged) {
+          if (substantiveChanged || presenceChanged) {
             const prevRoom = room;
             room = fresh;
+            (room.members || []).forEach(m => { m.online = isMemberOnline(m.cid); });
             playRemoteSyncSfx(prevRoom, room);
             saveRoomToStorage(room);
             syncScreenToRoomStatus();
-            if (onlyTimerChanged && ui.screen === 'auction') updateAuctionTimerUI();
+            if (onlyTimerChanged && !presenceChanged && ui.screen === 'auction') updateAuctionTimerUI();
             else render();
           } else {
             room.hostPing = fresh.hostPing;
@@ -1283,8 +1391,12 @@ function checkAutoHostTakeover() {
   return true;
 }
 
-window.addEventListener('pagehide', transferHostOnLeave);
-window.addEventListener('beforeunload', transferHostOnLeave);
+function handlePageLeave() {
+  markPresenceOffline();
+  transferHostOnLeave();
+}
+window.addEventListener('pagehide', handlePageLeave);
+window.addEventListener('beforeunload', handlePageLeave);
 
 function broadcastRoom() {
   if (!room) return;
@@ -1629,10 +1741,16 @@ function genRoomCode() {
 }
 
 function createRoom() {
+  const name = (ui.playerName || '').trim().slice(0, 18);
+  if (!name) {
+    ui.screen = 'start';
+    showToast('Please enter your name first!', 'warn');
+    render();
+    setTimeout(() => document.getElementById('nameInput')?.focus(), 50);
+    return;
+  }
   const code = genRoomCode();
   const team = TEAMS.find(t => t.id === ui.pickedTeamId) || TEAMS[7];
-  const name = (ui.playerName || 'HOST').trim().slice(0, 18) || 'HOST';
-  try { localStorage.setItem('ipl_mega_name', name); } catch (e) {}
 
   const teamStates = {};
   TEAMS.forEach(t => {
@@ -1688,12 +1806,20 @@ function createRoom() {
 async function joinRoomByCode(code) {
   const clean = (code || '').trim().toUpperCase();
   if (!clean) return;
+  if (!(ui.playerName || '').trim()) {
+    openJoinNameModal(clean);
+    return;
+  }
   let found = null;
   if (onlineDbUrl) {
     try {
       const cloudState = await fbFetch(`/rooms/${clean}/state.json`);
       if (cloudState && cloudState.code === clean) {
-        const chatObj = await fbFetch(`/rooms/${clean}/chat.json`).catch(() => null);
+        const [chatObj, presObj] = await Promise.all([
+          fbFetch(`/rooms/${clean}/chat.json`).catch(() => null),
+          fbFetch(`/rooms/${clean}/presence.json`).catch(() => null)
+        ]);
+        if (presObj && typeof presObj === 'object') roomPresence = presObj;
         const now = Date.now();
         cloudState.chat = chatObj ? Object.values(chatObj).filter(m => m && m.type === 'msg' && m.ts && (now - m.ts) < USER_CHAT_TTL_MS).sort((a,b) => (a.ts||0)-(b.ts||0)) : [];
         found = cloudState;
@@ -1706,8 +1832,32 @@ async function joinRoomByCode(code) {
     return;
   }
   room = normalizeRoomState(found);
+  if ((room.kickedCids || []).includes(CLIENT_ID)) {
+    room = null;
+    showToast('You were removed from this room by the Host', 'warn');
+    render();
+    return;
+  }
   const name = (ui.playerName || 'Player').trim().slice(0, 18) || 'Player';
   let me = room.members.find(m => m.cid === CLIENT_ID);
+  if (!me) {
+    // Check if an offline member with the exact same name left earlier -> reclaim their spot
+    const offlineSame = room.members.find(m => m.cid !== CLIENT_ID && m.name && m.name.toLowerCase() === name.toLowerCase() && !isMemberOnline(m.cid));
+    if (offlineSame) {
+      const oldCid = offlineSame.cid;
+      offlineSame.cid = CLIENT_ID;
+      offlineSame.online = true;
+      offlineSame.name = name;
+      if (offlineSame.teamId && room.teams[offlineSame.teamId]?.ownerCid === oldCid) {
+        room.teams[offlineSame.teamId].ownerCid = CLIENT_ID;
+        room.teams[offlineSame.teamId].ownerName = name;
+      }
+      if (room.hostCid === oldCid) room.hostCid = CLIENT_ID;
+      me = offlineSame;
+      setLiveEvent({ type: 'sys', text: `${name} rejoined${me.teamId ? ' as ' + teamById(me.teamId).short : ''}`, teamId: me.teamId || undefined, time: nowTime() });
+      if (onlineDbUrl && !isRunner()) sendCloudAction('join', { teamId: me.teamId });
+    }
+  }
   if (!me) {
     const freeTeam = (ui.pickedTeamId && room.teams[ui.pickedTeamId] && !room.teams[ui.pickedTeamId].ownerCid) ? ui.pickedTeamId : null;
     if (freeTeam) {
@@ -1723,6 +1873,12 @@ async function joinRoomByCode(code) {
   } else {
     me.online = true;
     me.name = name;
+    if (isHost()) {
+      room.runnerCid = CLIENT_ID;
+      room.hostAwaySince = null;
+      room.hostPing = Date.now();
+    }
+    setLiveEvent({ type: 'sys', text: `${name} rejoined${me.teamId ? ' (' + teamById(me.teamId).short + ')' : ''}`, teamId: me.teamId || undefined, time: nowTime() });
     if (onlineDbUrl && !isRunner()) sendCloudAction('join', { teamId: me.teamId });
   }
   connectChannel(clean);
@@ -1764,8 +1920,9 @@ function fmtCr(v) {
 function pickNextRandomPlayer() {
   const upcoming = room.pool.filter(p => p.status === 'up');
   if (upcoming.length === 0) {
-    room.status = 'ended';
     room.currentPlayerId = null;
+    if (room.rtmPending) return; // Wait for final background RTM to settle before ending auction
+    room.status = 'ended';
     setLiveEvent({ type: 'sys', text: 'Auction ended! View final squads & Head-to-Head.', time: nowTime() });
     stopLocalTimerTick();
     ui.screen = 'results';
@@ -1780,7 +1937,6 @@ function pickNextRandomPlayer() {
   room.leadingTeamId = null;
   room.bidHistoryStack = [];
   room.timerLeft = room.bidTimerSec;
-  room.rtmPending = null;
 }
 
 function openStartAiConfirmModal(emptyCount) {
@@ -1822,11 +1978,6 @@ function openStartAiConfirmModal(emptyCount) {
 
 function startAuction() {
   if (!isHost()) return;
-  const emptyCount = Object.values(room.teams).filter(t => !t.ownerCid).length;
-  if (emptyCount > 0 && !room.aiBots) {
-    openStartAiConfirmModal(emptyCount);
-    return;
-  }
   launchAuction();
 }
 
@@ -1992,6 +2143,7 @@ function evaluatePlayerForBot(teamId, ts, player) {
 }
 
 function maybeRunAiBotBid() {
+  if (!room || !room.aiBots) return false;
   const player = room.pool.find(p => p.id === room.currentPlayerId);
   if (!player) return false;
   const baseStep = room.leadingTeamId ? 0.25 : 0;
@@ -2091,7 +2243,7 @@ function startLocalTimerTick() {
       }
       return;
     }
-    if (room.paused || room.rtmPending) return;
+    if (room.paused) return;
     room.timerLeft = Math.max(0, room.timerLeft - 1);
     let needFullRender = pruneChat(room);
     if (room.aiBots && room.timerLeft >= 2 && room.timerLeft <= Math.max(2, room.bidTimerSec - 1)) {
@@ -2134,7 +2286,7 @@ function getTeamRuleStats(ts) {
 }
 
 function canBid(teamId, player, amount, ignoreRtmPending = false) {
-  if (!room || !player || room.paused || (!ignoreRtmPending && room.rtmPending)) return { ok: false, reason: 'Paused' };
+  if (!room || !player || room.paused) return { ok: false, reason: 'Paused' };
   const ts = room.teams[teamId];
   if (!ts) return { ok: false, reason: 'No team' };
   if (!ignoreRtmPending && room.leadingTeamId === teamId) return { ok: false, reason: 'Leading' };
@@ -2190,9 +2342,18 @@ function resolveCurrentPlayer() {
     // Check RTM eligibility: previous team owned player, did not win, has RTM > 0, and can afford
     const prevId = player.prevTeam;
     if (prevId && prevId !== room.leadingTeamId && room.teams[prevId]?.ownerCid && room.teams[prevId].rtmLeft > 0) {
-      if (canBid(prevId, player, room.currentBid).ok) {
+      if (canBid(prevId, player, room.currentBid, true).ok) {
+        // If an earlier RTM is still unresolved, auto-settle it to its winning bidder before opening the new RTM
+        if (room.rtmPending) {
+          const oldRtm = room.rtmPending;
+          const oldP = room.pool.find(p => p.id === oldRtm.playerId);
+          room.rtmPending = null;
+          if (oldP) finalizeSale(oldP, oldRtm.winnerTeamId, oldRtm.finalPrice || oldRtm.price, false);
+        }
+        player.status = 'rtm_pending';
         room.rtmPending = { stage: 'ask_rtm', playerId: player.id, winnerTeamId: room.leadingTeamId, price: room.currentBid, finalPrice: room.currentBid, eligibleTeamId: prevId };
-        setLiveEvent({ type: 'sys', text: `RTM option open for ${teamById(prevId).short} on ${player.name} (${fmtCr(room.currentBid)})`, teamId: prevId, time: nowTime() });
+        setLiveEvent({ type: 'sys', text: `RTM live for ${teamById(prevId).short} on ${player.name} (${fmtCr(room.currentBid)}) — Auction continues!`, teamId: prevId, time: nowTime() });
+        pickNextRandomPlayer();
         broadcastRoom();
         render();
         return;
@@ -2209,7 +2370,7 @@ function resolveCurrentPlayer() {
   }
 }
 
-function finalizeSale(player, teamId, price) {
+function finalizeSale(player, teamId, price, advanceNext = true) {
   const ts = room.teams[teamId];
   player.status = 'sold';
   player.soldTo = teamId;
@@ -2220,7 +2381,7 @@ function finalizeSale(player, teamId, price) {
   setLiveEvent({ type: 'sys', text: `🎵 ${ant ? ant.chant + ' · ' : ''}SOLD! ${player.name} to ${teamById(teamId).short} for ${fmtCr(price)}`, teamId, time: nowTime() });
   playTeamAnthem(teamId);
   showSoldAnthemToast(teamId, player.name, price);
-  pickNextRandomPlayer();
+  if (advanceNext || !room.currentPlayerId) pickNextRandomPlayer();
   broadcastRoom();
   render();
 }
@@ -2247,7 +2408,7 @@ function processRtmActionOnHost(stage, payload) {
   if (stage === 'ask_rtm' && rtm.stage === 'ask_rtm') {
     if (!payload.useRtm) {
       room.rtmPending = null;
-      finalizeSale(player, rtm.winnerTeamId, rtm.price);
+      finalizeSale(player, rtm.winnerTeamId, rtm.price, false);
       return true;
     }
     // RTM applied! Ask winning team for ONE final counter-offer price
@@ -2317,7 +2478,7 @@ function processRtmActionOnHost(stage, payload) {
         text: `✅ RTM APPROVED! ${teamById(rtm.eligibleTeamId).short} matched ${fmtCr(finalPrice)} for ${player.name}`,
         time: nowTime()
       });
-      finalizeSale(player, rtm.eligibleTeamId, finalPrice);
+      finalizeSale(player, rtm.eligibleTeamId, finalPrice, false);
       return true;
     } else {
       room.rtmPending = null;
@@ -2327,17 +2488,25 @@ function processRtmActionOnHost(stage, payload) {
         text: `❌ RTM declined! ${player.name} goes to ${teamById(rtm.winnerTeamId).short} for ${fmtCr(finalPrice)}`,
         time: nowTime()
       });
-      finalizeSale(player, rtm.winnerTeamId, finalPrice);
+      finalizeSale(player, rtm.winnerTeamId, finalPrice, false);
       return true;
     }
   }
   return false;
 }
 
+function canActOnTeam(teamId) {
+  if (!room || !teamId) return false;
+  const me = getMyMember();
+  if (me?.teamId === teamId) return true;
+  // Host can only step in if NO human owns that team and AI bots are off
+  const owner = room.teams[teamId]?.ownerCid;
+  return !owner && !room.aiBots && isHost();
+}
+
 function handleRtmDecision(useRtm) {
   if (!room || !room.rtmPending || room.rtmPending.stage !== 'ask_rtm') return;
-  const me = getMyMember();
-  if (!me || (me.teamId !== room.rtmPending.eligibleTeamId && !isHost())) return;
+  if (!canActOnTeam(room.rtmPending.eligibleTeamId)) return;
   if (onlineDbUrl && !isRunner()) {
     sendCloudAction('rtm', { stage: 'ask_rtm', useRtm });
     showToast(useRtm ? 'RTM applied! Waiting for final offer…' : 'Passed RTM');
@@ -2348,8 +2517,7 @@ function handleRtmDecision(useRtm) {
 
 function handleRtmCounterOffer(offerPrice) {
   if (!room || !room.rtmPending || room.rtmPending.stage !== 'counter_offer') return;
-  const me = getMyMember();
-  if (!me || (me.teamId !== room.rtmPending.winnerTeamId && !isHost())) return;
+  if (!canActOnTeam(room.rtmPending.winnerTeamId)) return;
   const cleanOffer = Math.max(room.rtmPending.price, Math.round((Number(offerPrice) || room.rtmPending.price) * 100) / 100);
   const player = room.pool.find(p => p.id === room.rtmPending.playerId);
   if (cleanOffer > room.rtmPending.price && player) {
@@ -2366,8 +2534,7 @@ function handleRtmCounterOffer(offerPrice) {
 
 function handleRtmFinalApproval(approve) {
   if (!room || !room.rtmPending || room.rtmPending.stage !== 'confirm_rtm') return;
-  const me = getMyMember();
-  if (!me || (me.teamId !== room.rtmPending.eligibleTeamId && !isHost())) return;
+  if (!canActOnTeam(room.rtmPending.eligibleTeamId)) return;
   if (approve) {
     const player = room.pool.find(p => p.id === room.rtmPending.playerId);
     const chk = canBid(room.rtmPending.eligibleTeamId, player, room.rtmPending.finalPrice, true);
@@ -2408,6 +2575,50 @@ function hostAction(act) {
   ui.hostMenuOpen = false;
   broadcastRoom();
   render();
+}
+
+function confirmKickPlayer(targetCid) {
+  if (!isHost() || !room || !targetCid || targetCid === CLIENT_ID) return;
+  const target = room.members.find(m => m.cid === targetCid);
+  if (!target) return;
+  const tInfo = target.teamId ? teamById(target.teamId) : null;
+  openModal(`
+    <div class="p-4 border-b border-[#332d1e] flex items-center justify-between">
+      <h3 class="font-extrabold text-base text-red-400">Kick Player?</h3>
+      <button id="closeKickMod" class="btn-xs px-2.5 rounded-lg bg-[#272318] text-xs font-bold">✕</button>
+    </div>
+    <div class="p-4 space-y-3 text-xs text-zinc-300">
+      <p>Remove <strong class="text-white">${target.name}</strong>${tInfo ? ` (${tInfo.emoji} ${tInfo.short})` : ''} from room <strong class="text-emerald-400 mono">${room.code}</strong>?</p>
+      <p class="text-[11px] text-zinc-400">${tInfo ? `Their team (${tInfo.short}) will be released so another player or AI Bot can take over.` : 'They will be removed from the room immediately.'}</p>
+      <div class="grid grid-cols-2 gap-2 pt-1">
+        <button id="cancelKickBtn" class="btn-sm rounded-xl bg-[#272318] text-zinc-300 font-bold">Cancel</button>
+        <button id="confirmKickBtn" class="btn-sm rounded-xl bg-red-600 text-white font-extrabold">Kick Player</button>
+      </div>
+    </div>
+  `);
+  document.getElementById('closeKickMod').onclick = closeModal;
+  document.getElementById('cancelKickBtn').onclick = closeModal;
+  document.getElementById('confirmKickBtn').onclick = () => {
+    if (!isHost() || !room) { closeModal(); return; }
+    const mem = room.members.find(m => m.cid === targetCid);
+    if (mem) {
+      if (mem.teamId && room.teams[mem.teamId]?.ownerCid === targetCid) {
+        room.teams[mem.teamId].ownerCid = null;
+        room.teams[mem.teamId].ownerName = null;
+      }
+      room.members = room.members.filter(m => m.cid !== targetCid);
+      if (!Array.isArray(room.kickedCids)) room.kickedCids = [];
+      if (!room.kickedCids.includes(targetCid)) room.kickedCids.push(targetCid);
+      if (onlineDbUrl) {
+        fbFetch(`/rooms/${room.code}/presence/${targetCid}.json`, { method: 'DELETE' }).catch(() => {});
+      }
+      setLiveEvent({ type: 'sys', text: `Host kicked ${mem.name} from the room`, time: nowTime() });
+      broadcastRoom();
+      showToast(`Kicked ${mem.name}`, 'info');
+    }
+    closeModal();
+    render();
+  };
 }
 
 // ============================================================
@@ -3238,6 +3449,52 @@ function openModal(innerHtml) {
   try { if (window.lucide) lucide.createIcons(); } catch (e) {}
 }
 
+function savePlayerName(nm) {
+  const clean = (nm || '').trim().slice(0, 18);
+  ui.playerName = clean;
+  try { if (clean) localStorage.setItem('ipl_mega_player_name', clean); } catch (e) {}
+  return clean;
+}
+
+function openJoinNameModal(code) {
+  const cleanCode = (code || '').trim().toUpperCase();
+  if (!cleanCode) return;
+  openModal(`
+    <div class="p-4 border-b border-[#332d1e] flex items-center justify-between">
+      <div>
+        <h3 class="font-extrabold text-base text-yellow-300">🏏 Join IPL Mega Auction</h3>
+        <div class="text-xs text-zinc-400 mt-0.5">Room Code: <span class="mono font-extrabold text-emerald-400">${cleanCode}</span></div>
+      </div>
+      <button id="closeJoinNameMod" class="btn-xs px-2.5 rounded-lg bg-[#272318] text-xs font-bold">✕</button>
+    </div>
+    <div class="p-4 space-y-3">
+      <div>
+        <label class="block text-xs font-bold text-zinc-200 mb-1.5">Enter Your Name *</label>
+        <input id="joinNameInput" type="text" value="" placeholder="Enter your name" maxlength="18" class="w-full px-3.5 py-3 rounded-xl bg-[#13110c] border border-yellow-500/60 text-sm font-bold text-white outline-none focus:border-yellow-400" />
+        <p class="text-[11px] text-zinc-400 mt-1">Your name will be visible to the host and all players in the auction.</p>
+      </div>
+      <button id="confirmJoinNameBtn" class="w-full py-3 rounded-xl bg-[#facc15] text-zinc-950 font-black text-sm shadow-lg">Join Auction Room →</button>
+    </div>
+  `);
+  const inp = document.getElementById('joinNameInput');
+  if (inp) setTimeout(() => { inp.focus(); inp.select(); }, 50);
+  const doJoin = async () => {
+    const nm = savePlayerName(document.getElementById('joinNameInput')?.value || '');
+    if (!nm) {
+      showToast('Please enter your name before joining!', 'warn');
+      document.getElementById('joinNameInput')?.focus();
+      return;
+    }
+    const btn = document.getElementById('confirmJoinNameBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Connecting to room…'; }
+    closeModal();
+    await joinRoomByCode(cleanCode);
+  };
+  document.getElementById('closeJoinNameMod').onclick = closeModal;
+  document.getElementById('confirmJoinNameBtn').onclick = doJoin;
+  if (inp) inp.onkeydown = (e) => { if (e.key === 'Enter') doJoin(); };
+}
+
 function closeModal() {
   const overlay = document.getElementById('modalOverlay');
   if (!overlay) return;
@@ -3409,6 +3666,10 @@ function computeH2HMetrics() {
 // SCREEN RENDERERS
 // ============================================================
 function render() {
+  const activeEl = document.activeElement;
+  const wasChatFocused = activeEl && activeEl.id === 'chatInput';
+  const chatSelStart = wasChatFocused ? activeEl.selectionStart : null;
+  const chatSelEnd = wasChatFocused ? activeEl.selectionEnd : null;
   const prevTeamsScroll = document.getElementById('teamsBoardScroll')?.scrollTop || 0;
   const prevPlayersScroll = document.getElementById('playersBoardScroll')?.scrollTop || 0;
   const shell = document.getElementById('appShell');
@@ -3426,6 +3687,15 @@ function render() {
   if (newTeamsScroll && prevTeamsScroll > 0) newTeamsScroll.scrollTop = prevTeamsScroll;
   const newPlayersScroll = document.getElementById('playersBoardScroll');
   if (newPlayersScroll && prevPlayersScroll > 0) newPlayersScroll.scrollTop = prevPlayersScroll;
+  if (wasChatFocused) {
+    const newChatInp = document.getElementById('chatInput');
+    if (newChatInp) {
+      newChatInp.focus();
+      if (chatSelStart !== null && chatSelEnd !== null) {
+        try { newChatInp.setSelectionRange(chatSelStart, chatSelEnd); } catch (e) {}
+      }
+    }
+  }
 }
 
 function renderStart() {
@@ -3471,7 +3741,7 @@ function renderStart() {
           <!-- Name Input -->
           <div class="mb-5">
             <label class="block text-sm font-bold mb-2">Your name</label>
-            <input id="nameInput" type="text" value="${ui.playerName}" maxlength="18" class="w-full px-4 py-3 rounded-xl bg-[#1b1811] border border-[#332d1e] text-sm font-semibold focus:outline-none focus:border-yellow-500" />
+            <input id="nameInput" type="text" value="${(ui.playerName || '').replace(/"/g, '&quot;')}" placeholder="Enter your name" maxlength="18" class="w-full px-4 py-3 rounded-xl bg-[#1b1811] border border-[#332d1e] text-sm font-semibold focus:outline-none focus:border-yellow-500" />
           </div>
 
           <!-- Team Picker (Jersey Shield Cards) -->
@@ -3643,11 +3913,14 @@ function renderLobby() {
               const isHostTeam = ts.ownerCid === room.hostCid;
               const takenOther = ts.ownerCid && !isMine;
               return `
-                <button data-lteam="${t.id}" ${takenOther ? 'disabled' : ''} class="lteam-btn p-1.5 rounded-xl border flex flex-col items-center gap-1 transition ${isMine ? 'border-[#facc15] bg-yellow-500/10' : takenOther ? 'border-[#262217] bg-[#13110c]/40 opacity-40' : 'border-[#332d1e] bg-[#0d0c09]'}">
-                  <span class="w-8 h-8 rounded-full flex items-center justify-center font-black text-xs" style="background:${t.color};color:${t.text}">${t.letter}</span>
-                  <span class="text-[10px] font-medium truncate w-full text-center">${t.short}</span>
-                  ${isHostTeam ? '<span class="text-[9px] font-bold text-emerald-400">HOST</span>' : isMine ? '<span class="text-[9px] font-bold text-yellow-400">YOU</span>' : takenOther ? `<span class="text-[9px] font-semibold text-zinc-400 truncate w-full text-center">${(ts.ownerName || 'TAKEN').slice(0, 7)}</span>` : ''}
-                </button>
+                <div class="relative">
+                  <button data-lteam="${t.id}" ${takenOther ? 'disabled' : ''} class="lteam-btn w-full p-1.5 rounded-xl border flex flex-col items-center gap-1 transition ${isMine ? 'border-[#facc15] bg-yellow-500/10' : takenOther ? 'border-[#262217] bg-[#13110c]/40 opacity-50' : 'border-[#332d1e] bg-[#0d0c09]'}">
+                    <span class="w-8 h-8 rounded-full flex items-center justify-center font-black text-xs" style="background:${t.color};color:${t.text}">${t.letter}</span>
+                    <span class="text-[10px] font-medium truncate w-full text-center">${t.short}</span>
+                    ${isHostTeam ? '<span class="text-[9px] font-bold text-emerald-400">HOST</span>' : isMine ? '<span class="text-[9px] font-bold text-yellow-400">YOU</span>' : takenOther ? `<span class="text-[9px] font-semibold text-zinc-300 truncate w-full text-center">${(ts.ownerName || 'TAKEN').slice(0, 7)}</span>` : ''}
+                  </button>
+                  ${isHost() && takenOther ? `<button data-kick="${ts.ownerCid}" title="Kick ${ts.ownerName || 'player'}" class="kick-btn absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-red-600 text-white text-[10px] font-black flex items-center justify-center shadow border border-[#0d0c09]">✕</button>` : ''}
+                </div>
               `;
             }).join('')}
           </div>
@@ -3656,7 +3929,7 @@ function renderLobby() {
 
       <!-- Bottom Tab Bar (Players / Chat / Settings) -->
       <div class="px-3 grid grid-cols-3 gap-1.5 shrink-0">
-        <button data-ltab="players" class="ltab-btn btn-sm py-2 rounded-xl text-xs font-bold ${ui.lobbyTab === 'players' ? 'bg-yellow-500/20 text-yellow-300' : 'bg-[#17150f] text-zinc-400'}">Players (${room.members.length}/10)</button>
+        <button data-ltab="players" class="ltab-btn btn-sm py-2 rounded-xl text-xs font-bold ${ui.lobbyTab === 'players' ? 'bg-yellow-500/20 text-yellow-300' : 'bg-[#17150f] text-zinc-400'}">Players (${room.members.filter(m => isMemberOnline(m.cid)).length}/${room.members.length} 🟢)</button>
         <button data-ltab="chat" class="ltab-btn btn-sm py-2 rounded-xl text-xs font-bold ${ui.lobbyTab === 'chat' ? 'bg-yellow-500/20 text-yellow-300' : 'bg-[#17150f] text-zinc-400'}">Chat</button>
         <button data-ltab="settings" class="ltab-btn btn-sm py-2 rounded-xl text-xs font-bold ${ui.lobbyTab === 'settings' ? 'bg-yellow-500/20 text-yellow-300' : 'bg-[#17150f] text-zinc-400'}">Settings</button>
       </div>
@@ -3667,16 +3940,23 @@ function renderLobby() {
           <div class="flex-1 overflow-y-auto scrollbar-thin space-y-2">
             ${room.members.map(m => {
               const t = m.teamId ? teamById(m.teamId) : null;
+              const on = isMemberOnline(m.cid);
               return `
-                <div class="flex items-center justify-between p-3 rounded-xl bg-[#17150f] border border-[#332d1e]">
-                  <div class="flex items-center gap-3">
-                    <span class="w-9 h-9 rounded-full flex items-center justify-center font-black text-xs" style="background:${t ? t.color : '#3f3f46'};color:${t ? t.text : '#fff'}">${t ? t.letter : '?'}</span>
-                    <div>
-                      <div class="text-sm font-bold flex items-center gap-1.5">${m.name} ${m.cid === room.hostCid ? '<span class="text-emerald-400">👑</span>' : ''}</div>
-                      <div class="text-xs text-zinc-400">${t ? t.short : 'Spectator'}</div>
+                <div class="flex items-center justify-between p-3 rounded-xl bg-[#17150f] border ${on ? 'border-[#332d1e]' : 'border-[#262217] opacity-65'}">
+                  <div class="flex items-center gap-3 min-w-0">
+                    <span class="w-9 h-9 rounded-full flex items-center justify-center font-black text-xs shrink-0" style="background:${t ? t.color : '#3f3f46'};color:${t ? t.text : '#fff'}">${t ? t.letter : '?'}</span>
+                    <div class="min-w-0">
+                      <div class="text-sm font-bold flex items-center gap-1.5 truncate">${m.name}${m.cid === CLIENT_ID ? ' <span class="text-[10px] text-yellow-400 font-bold">(You)</span>' : ''} ${m.cid === room.hostCid ? '<span class="text-emerald-400">👑</span>' : ''}</div>
+                      <div class="text-xs text-zinc-400">${t ? `${t.emoji} ${t.short}` : 'Spectator'}</div>
                     </div>
                   </div>
-                  <span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold ${on ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30' : 'bg-zinc-800 text-zinc-400 border border-zinc-700'}">
+                      <span class="w-2 h-2 rounded-full ${on ? 'bg-emerald-400' : 'bg-zinc-500'}"></span>
+                      ${on ? 'Online' : 'Offline'}
+                    </span>
+                    ${isHost() && m.cid !== CLIENT_ID ? `<button data-kick="${m.cid}" class="kick-btn btn-xs px-2 py-0.5 rounded-lg bg-red-600/20 border border-red-500/50 text-red-400 text-[10px] font-extrabold">Kick</button>` : ''}
+                  </div>
                 </div>
               `;
             }).join('')}
@@ -3748,27 +4028,28 @@ function renderChatBox() {
   pruneChat(room);
   const ev = room.liveEvent;
   const evTeam = ev && ev.teamId ? teamById(ev.teamId) : null;
+  const msgsNewestFirst = [...(room.chat || [])].reverse();
   return `
     <div class="flex-1 min-h-0 flex flex-col">
+      <form id="chatForm" class="flex gap-2 shrink-0 mb-2">
+        <input id="chatInput" type="text" value="${(ui.chatDraft || '').replace(/"/g, '&quot;')}" placeholder="${me?.teamId ? 'Type a message…' : 'Chat as spectator…'}" class="flex-1 min-w-0 px-3 py-2 rounded-xl bg-[#17150f] border border-[#332d1e] text-xs text-zinc-100 focus:outline-none focus:border-yellow-500" />
+        <button id="chatSendBtn" type="button" class="btn-sm px-3.5 rounded-xl bg-[#facc15] text-zinc-950 font-extrabold text-xs flex items-center gap-1 hover:bg-[#eab308]"><i data-lucide="send" class="w-3.5 h-3.5"></i> Send</button>
+      </form>
       ${ev ? `
-        <div class="mb-2 px-2.5 py-1.5 rounded-xl bg-[#17150f] border border-[#332d1e] text-[11px] flex items-center gap-1.5 shrink-0">
+        <div class="mb-1.5 px-2.5 py-1 rounded-xl bg-[#17150f] border border-[#332d1e] text-[11px] flex items-center gap-1.5 shrink-0">
           ${evTeam ? `<span class="w-4 h-4 rounded text-[9px] font-black flex items-center justify-center shrink-0" style="background:${evTeam.color};color:${evTeam.text}">${evTeam.letter}</span>` : '<span class="text-yellow-400 shrink-0">⚡</span>'}
           <span class="truncate text-zinc-300">${ev.type === 'bid' && evTeam ? `<strong style="color:${evTeam.color}">${ev.text.split(' ')[0]}</strong> ${ev.text.split(' ').slice(1).join(' ')}` : ev.text}</span>
         </div>
       ` : ''}
-      <div id="chatScroll" class="flex-1 min-h-[140px] overflow-y-auto scrollbar-thin space-y-2 pr-1 mb-2">
-        ${room.chat.length ? room.chat.map(c => {
+      <div id="chatScroll" class="flex-1 min-h-0 overflow-y-auto scrollbar-thin space-y-1.5 pr-1">
+        ${msgsNewestFirst.length ? msgsNewestFirst.map(c => {
           const t = c.teamId ? teamById(c.teamId) : null;
           return `<div class="text-xs flex items-baseline justify-between gap-2">
             <div class="min-w-0 break-words"><strong style="color:${t ? t.color : '#facc15'}">${t ? t.emoji + ' ' : '💬 '}${c.sender}:</strong> <span class="text-zinc-200">${c.text}</span></div>
             <span class="text-[10px] text-zinc-500 shrink-0">${c.time || ''}</span>
           </div>`;
-        }).join('') : '<div class="text-[11px] text-zinc-500 text-center py-4">No messages yet · Chats auto-clear after 12 min</div>'}
+        }).join('') : '<div class="text-[11px] text-zinc-500 text-center py-3">No messages yet · Chats auto-clear after 12 min</div>'}
       </div>
-      <form id="chatForm" class="flex gap-2 shrink-0 pt-1">
-        <input id="chatInput" type="text" value="${(ui.chatDraft || '').replace(/"/g, '&quot;')}" placeholder="${me?.teamId ? 'Type a message…' : 'Chat as spectator…'}" class="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl bg-[#17150f] border border-[#332d1e] text-xs text-zinc-100 focus:outline-none focus:border-yellow-500" />
-        <button id="chatSendBtn" type="button" class="px-4 rounded-xl bg-[#facc15] text-zinc-950 font-bold text-xs flex items-center gap-1 hover:bg-[#eab308]"><i data-lucide="send" class="w-3.5 h-3.5"></i> Send</button>
-      </form>
     </div>
   `;
 }
@@ -3800,7 +4081,7 @@ function renderAuction() {
           <button id="aucWaBtn" title="WhatsApp Share" class="btn-sm w-8 rounded-xl bg-emerald-600 text-white flex items-center justify-center"><i data-lucide="message-circle" class="w-3.5 h-3.5"></i></button>
           <button id="aucSoundBtn" title="Sound" class="btn-sm w-8 rounded-xl bg-[#13110c] border border-[#332d1e] text-emerald-400 flex items-center justify-center"><i data-lucide="${ui.soundOn ? 'volume-2' : 'volume-x'}" class="w-3.5 h-3.5"></i></button>
           <button id="aucRulesBtn" title="Rules" class="btn-sm w-8 rounded-xl bg-[#13110c] border border-[#332d1e] text-zinc-300 flex items-center justify-center"><i data-lucide="help-circle" class="w-3.5 h-3.5"></i></button>
-          <button id="aucH2HBtn" title="Results & H2H" class="btn-sm px-2 rounded-xl bg-[#13110c] border border-[#332d1e] text-emerald-400 text-[11px] font-extrabold">H2H</button>
+          <button id="aucH2HBtn" title="Head-to-Head (Unlocks at 18 players)" class="btn-sm px-2 rounded-xl border text-[11px] font-extrabold ${canOpenH2H().ok ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300' : 'bg-[#13110c] border-[#332d1e] text-zinc-500'}">H2H</button>
           ${isHost() ? `<button id="endAuctionTopBtn" class="btn-sm px-2 rounded-xl bg-red-600 text-white text-[11px] font-extrabold">End</button>` : ''}
           ${isHost() ? `<button id="hostMenuBtn" class="btn-sm px-2 rounded-xl bg-yellow-900/40 border border-yellow-500/40 text-yellow-200 text-[11px] font-bold">Host</button>` : ''}
           <button id="aucHomeBtn" title="Home" class="btn-sm w-8 rounded-xl bg-[#13110c] border border-[#332d1e] text-zinc-300 flex items-center justify-center"><i data-lucide="home" class="w-3.5 h-3.5"></i></button>
@@ -3886,14 +4167,17 @@ function renderAuction() {
             <span class="${stg === 'confirm_rtm' ? 'text-yellow-300' : 'text-zinc-500'}">3. Approve ${stg === 'confirm_rtm' ? '●' : ''}</span>
           </div>
         `;
+        const rtmOwnerLabel = room.teams[rtm.eligibleTeamId]?.ownerName ? ` (${room.teams[rtm.eligibleTeamId].ownerName})` : '';
+        const winOwnerLabel = room.teams[rtm.winnerTeamId]?.ownerName ? ` (${room.teams[rtm.winnerTeamId].ownerName})` : '';
+        const rtmRuleHint = `<div class="text-[10px] text-zinc-400 leading-snug">📜 <strong class="text-zinc-300">RTM Rule:</strong> ${rtmTeam.short} can match → ${winTeam.short} sets 1 final offer → ${rtmTeam.short} approves or declines.</div>`;
         if (stg === 'ask_rtm') {
-          const canAct = (me?.teamId === rtm.eligibleTeamId || isHost());
+          const canAct = canActOnTeam(rtm.eligibleTeamId);
           return `
             <div class="mx-3 mt-2 p-3 rounded-2xl bg-yellow-500/15 border border-yellow-500 space-y-2 shrink-0">
               ${stepBar}
               <div class="flex items-center justify-between gap-2">
                 <div class="text-xs">
-                  <strong class="text-yellow-300">RTM Live:</strong> ${rtmTeam.emoji} ${rtmTeam.short} deciding on <strong>${rtmPlayer?.name || 'player'}</strong> at <strong class="text-emerald-400">${fmtCr(rtm.price)}</strong> (${room.teams[rtm.eligibleTeamId].rtmLeft} left)
+                  <strong class="text-yellow-300">RTM Live:</strong> ${rtmTeam.emoji} ${rtmTeam.short}${rtmOwnerLabel} deciding on <strong>${rtmPlayer?.name || 'player'}</strong> at <strong class="text-emerald-400">${fmtCr(rtm.price)}</strong> (${room.teams[rtm.eligibleTeamId].rtmLeft} RTM left)
                 </div>
                 ${canAct ? `
                   <div class="flex gap-1.5 shrink-0">
@@ -3902,18 +4186,19 @@ function renderAuction() {
                   </div>
                 ` : ''}
               </div>
-              ${!canAct ? `<div class="text-[11px] text-zinc-300">👀 Waiting for ${rtmTeam.emoji} ${rtmTeam.short} to use RTM or Pass…</div>` : ''}
+              ${!canAct ? `<div class="text-[11px] text-yellow-200/90 font-semibold">👀 Waiting for ${rtmTeam.emoji} ${rtmTeam.short}${rtmOwnerLabel} to Use RTM or Pass…</div>` : ''}
+              ${rtmRuleHint}
             </div>
           `;
         }
         if (stg === 'counter_offer') {
-          const canAct = (me?.teamId === rtm.winnerTeamId || isHost());
+          const canAct = canActOnTeam(rtm.winnerTeamId);
           const cap = room.maxBidCap || 23;
           return `
             <div class="mx-3 mt-2 p-3 rounded-2xl bg-yellow-500/15 border border-yellow-500 space-y-2 shrink-0">
               ${stepBar}
               <div class="text-xs">
-                <strong class="text-yellow-300">${rtmTeam.emoji} ${rtmTeam.short} Applied RTM!</strong> ${winTeam.emoji} ${winTeam.short} making ONE final offer for <strong>${rtmPlayer?.name || 'player'}</strong> (min ${fmtCr(rtm.price)}, max ₹${cap} Cr)
+                <strong class="text-yellow-300">${rtmTeam.emoji} ${rtmTeam.short} Applied RTM!</strong> ${winTeam.emoji} ${winTeam.short}${winOwnerLabel} making ONE final offer for <strong>${rtmPlayer?.name || 'player'}</strong> (min ${fmtCr(rtm.price)}, max ₹${cap} Cr)
               </div>
               ${canAct ? `
                 <div class="flex items-center gap-1.5">
@@ -3922,25 +4207,27 @@ function renderAuction() {
                   <button data-rtmbump="1" class="rtm-bump btn-xs px-2 rounded-lg bg-[#272318] text-[11px] font-bold">+1</button>
                   <button id="rtmOfferSendBtn" class="btn-xs flex-1 px-2.5 rounded-lg bg-[#facc15] text-zinc-950 text-xs font-extrabold">Send Offer</button>
                 </div>
-              ` : `<div class="text-[11px] text-zinc-300">👀 Waiting for ${winTeam.emoji} ${winTeam.short} to submit final counter-offer…</div>`}
+              ` : `<div class="text-[11px] text-yellow-200/90 font-semibold">👀 Waiting for ${winTeam.emoji} ${winTeam.short}${winOwnerLabel} to submit final counter-offer…</div>`}
+              ${rtmRuleHint}
             </div>
           `;
         }
         // stage === 'confirm_rtm'
-        const canApprove = (me?.teamId === rtm.eligibleTeamId || isHost());
+        const canApprove = canActOnTeam(rtm.eligibleTeamId);
         const appChk = rtmPlayer ? canBid(rtm.eligibleTeamId, rtmPlayer, rtm.finalPrice, true) : { ok: true };
         return `
           <div class="mx-3 mt-2 p-3 rounded-2xl bg-yellow-500/15 border border-yellow-500 space-y-2 shrink-0">
             ${stepBar}
             <div class="text-xs">
-              <strong class="text-yellow-300">Final Offer:</strong> ${winTeam.emoji} ${winTeam.short} offered <strong class="text-emerald-400">${fmtCr(rtm.finalPrice)}</strong> for <strong>${rtmPlayer?.name || 'player'}</strong>. ${rtmTeam.emoji} ${rtmTeam.short} to approve or decline!
+              <strong class="text-yellow-300">Final Offer:</strong> ${winTeam.emoji} ${winTeam.short} offered <strong class="text-emerald-400">${fmtCr(rtm.finalPrice)}</strong> for <strong>${rtmPlayer?.name || 'player'}</strong>. ${rtmTeam.emoji} ${rtmTeam.short}${rtmOwnerLabel} to approve or decline!
             </div>
             ${canApprove ? `
               <div class="flex gap-1.5">
                 <button id="rtmFinalNoBtn" class="btn-xs flex-1 rounded-lg bg-[#272318] text-red-400 text-xs font-bold">Decline → ${winTeam.short}</button>
                 <button id="rtmFinalYesBtn" ${!appChk.ok ? 'disabled' : ''} class="btn-xs flex-1 rounded-lg text-xs font-extrabold ${appChk.ok ? 'bg-emerald-600 text-white' : 'bg-[#272318] text-zinc-500'}">${appChk.ok ? `Approve ${fmtCr(rtm.finalPrice)}` : appChk.reason}</button>
               </div>
-            ` : `<div class="text-[11px] text-zinc-300">👀 Waiting for ${rtmTeam.emoji} ${rtmTeam.short} to approve ${fmtCr(rtm.finalPrice)} or decline…</div>`}
+            ` : `<div class="text-[11px] text-yellow-200/90 font-semibold">👀 Waiting for ${rtmTeam.emoji} ${rtmTeam.short}${rtmOwnerLabel} to approve ${fmtCr(rtm.finalPrice)} or decline…</div>`}
+            ${rtmRuleHint}
           </div>
         `;
       })() : ''}
@@ -3959,7 +4246,7 @@ function renderAuction() {
       </div>
 
       <!-- Scrollable Tab Content -->
-      <div class="flex-1 min-h-0 p-3 flex flex-col">
+      <div class="flex-1 min-h-0 px-3 py-2 flex flex-col overflow-hidden">
         ${ui.auctionTab === 'chat' ? renderChatBox() : ui.auctionTab === 'teams' ? `
           <div class="flex items-center gap-1.5 mb-2 shrink-0">
             <button data-tfilt="all" class="tfilt-btn btn-xs px-3 rounded-lg text-[11px] font-bold ${ui.teamsFilter === 'all' ? 'bg-yellow-400 text-zinc-950' : 'bg-[#272318] text-zinc-300'}">All Teams (10)</button>
@@ -3978,24 +4265,32 @@ function renderAuction() {
               const ownerLabel = ts.ownerName ? ts.ownerName : (room.aiBots ? 'AI Bot' : 'Open');
               return `
                 <div class="rounded-2xl bg-[#17150f] border ${isMine ? 'border-yellow-500/60' : 'border-[#332d1e]'} overflow-hidden">
-                  <button data-expt="${t.id}" class="expt-btn w-full p-3 flex items-center justify-between text-left">
-                    <div class="flex items-center gap-2.5 min-w-0">
-                      <span class="w-8 h-8 rounded-xl flex items-center justify-center font-black text-xs shrink-0" style="background:${t.color};color:${t.text}">${t.letter}</span>
-                      <div class="min-w-0">
-                        <div class="text-sm font-bold truncate flex items-center gap-1.5">
-                          <span class="truncate">${t.emoji} ${t.short}</span>
-                          ${isMine ? '<span class="px-1.5 py-0.5 rounded bg-yellow-400 text-zinc-950 text-[9px] font-black">YOU</span>' : ''}
-                          ${ts.ownerCid === room.hostCid ? '<span class="px-1.5 py-0.5 rounded bg-yellow-900/60 text-yellow-200 text-[9px]">HOST</span>' : ''}
-                          ${!ts.ownerCid && room.aiBots ? '<span class="px-1.5 py-0.5 rounded bg-[#272318] text-zinc-300 text-[9px]">AI</span>' : ''}
+                  <div class="flex items-center">
+                    <button data-expt="${t.id}" class="expt-btn flex-1 min-w-0 p-3 flex items-center justify-between text-left">
+                      <div class="flex items-center gap-2.5 min-w-0">
+                        <span class="w-8 h-8 rounded-xl flex items-center justify-center font-black text-xs shrink-0" style="background:${t.color};color:${t.text}">${t.letter}</span>
+                        <div class="min-w-0">
+                          <div class="text-sm font-bold truncate flex items-center gap-1.5">
+                            <span class="truncate">${t.emoji} ${t.short}</span>
+                            ${isMine ? '<span class="px-1.5 py-0.5 rounded bg-yellow-400 text-zinc-950 text-[9px] font-black">YOU</span>' : ''}
+                            ${ts.ownerCid === room.hostCid ? '<span class="px-1.5 py-0.5 rounded bg-yellow-900/60 text-yellow-200 text-[9px]">HOST</span>' : ''}
+                            ${ts.ownerCid ? (isMemberOnline(ts.ownerCid)
+                              ? '<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 text-[9px] font-bold"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>Online</span>'
+                              : '<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 text-[9px] font-bold"><span class="w-1.5 h-1.5 rounded-full bg-zinc-500"></span>Offline</span>')
+                              : (room.aiBots ? '<span class="px-1.5 py-0.5 rounded bg-[#272318] text-zinc-300 text-[9px]">AI</span>' : '')}
+                          </div>
+                          <div class="text-[11px] text-zinc-400 truncate">${ownerLabel} · ${squad.length}/25 · ${os}/8 OS · ${ts.rtmLeft} RTM</div>
                         </div>
-                        <div class="text-[11px] text-zinc-400 truncate">${ownerLabel} · ${squad.length}/25 · ${os}/8 OS · ${ts.rtmLeft} RTM</div>
                       </div>
-                    </div>
-                    <div class="text-right shrink-0 ml-2">
-                      <div class="text-xs font-extrabold text-emerald-400 tabular-nums">${fmtCr(ts.purse)}</div>
-                      <i data-lucide="${exp ? 'chevron-up' : 'chevron-down'}" class="w-4 h-4 text-zinc-400 ml-auto"></i>
-                    </div>
-                  </button>
+                      <div class="text-right shrink-0 ml-2">
+                        <div class="text-xs font-extrabold text-emerald-400 tabular-nums">${fmtCr(ts.purse)}</div>
+                        <i data-lucide="${exp ? 'chevron-up' : 'chevron-down'}" class="w-4 h-4 text-zinc-400 ml-auto"></i>
+                      </div>
+                    </button>
+                    ${isHost() && ts.ownerCid && ts.ownerCid !== CLIENT_ID ? `
+                      <button data-kick="${ts.ownerCid}" class="kick-btn shrink-0 mr-2.5 px-2.5 py-1.5 rounded-lg bg-red-600/20 border border-red-500/50 text-red-400 text-[10px] font-extrabold">Kick</button>
+                    ` : ''}
+                  </div>
                   ${exp ? `
                     <div class="px-3 pb-3 pt-2 border-t border-[#332d1e]/80 space-y-1.5 bg-[#11100b]">
                       ${squad.length ? squad.map((p, idx) => `
@@ -4165,16 +4460,15 @@ function getQualifiedH2HTeams() {
 }
 
 function canOpenH2H() {
-  if (!room || room.status !== 'ended') {
-    return { ok: false, reason: 'H2H unlocks only after the whole auction ends.' };
-  }
+  if (!room) return { ok: false, reason: 'No active room.' };
   const me = getMyMember();
-  const qualified = getQualifiedH2HTeams();
-  if (me?.teamId && (room.teams[me.teamId]?.squad?.length || 0) < SQUAD_MIN) {
-    return { ok: false, reason: `Disqualified: Your team needs at least ${SQUAD_MIN} players for H2H.` };
+  const myCount = me?.teamId ? (room.teams[me.teamId]?.squad?.length || 0) : 0;
+  if (me?.teamId && myCount < SQUAD_MIN) {
+    return { ok: false, reason: `H2H unlocks when you have ${SQUAD_MIN} players (${myCount}/${SQUAD_MIN}).` };
   }
+  const qualified = getQualifiedH2HTeams();
   if (qualified.length < 2) {
-    return { ok: false, reason: `Need at least 2 teams with ${SQUAD_MIN}+ players for H2H.` };
+    return { ok: false, reason: me?.teamId ? `You have ${myCount} players! Need 1 more team to reach ${SQUAD_MIN} players for H2H.` : `Need at least 2 teams with ${SQUAD_MIN}+ players for H2H.` };
   }
   return { ok: true, reason: '' };
 }
@@ -4313,12 +4607,23 @@ function bindEvents() {
   if (openOnlineBtn) openOnlineBtn.onclick = openOnlineSyncModal;
   document.querySelectorAll('.stab-btn').forEach(b => b.onclick = () => { ui.startTab = b.dataset.stab; render(); });
   const nameInp = document.getElementById('nameInput');
-  if (nameInp) nameInp.oninput = (e) => { ui.playerName = e.target.value; };
+  if (nameInp) nameInp.oninput = (e) => { savePlayerName(e.target.value); };
   document.querySelectorAll('.tpick-btn').forEach(b => b.onclick = () => { ui.pickedTeamId = b.dataset.tpick; render(); });
+  const requireStartName = () => {
+    const nm = savePlayerName(ui.playerName);
+    if (!nm) {
+      showToast('Please enter your name first!', 'warn');
+      const el = document.getElementById('nameInput');
+      if (el) el.focus();
+      return false;
+    }
+    return true;
+  };
   const startNext = document.getElementById('startNextBtn');
-  if (startNext) startNext.onclick = () => { ui.screen = 'pick'; render(); };
+  if (startNext) startNext.onclick = () => { if (!requireStartName()) return; ui.screen = 'pick'; render(); };
   const playAgain = document.getElementById('playAgainBtn');
   if (playAgain) playAgain.onclick = () => {
+    if (!requireStartName()) return;
     try {
       const last = JSON.parse(localStorage.getItem('ipl_mega_last') || 'null');
       if (last && last.teamId) ui.pickedTeamId = last.teamId;
@@ -4326,8 +4631,17 @@ function bindEvents() {
     ui.screen = 'setup'; render();
   };
   const joinBtn = document.getElementById('joinCodeBtn');
-  if (joinBtn) joinBtn.onclick = () => joinRoomByCode(document.getElementById('joinCodeInput').value);
-  document.querySelectorAll('.rejoin-btn').forEach(b => b.onclick = () => joinRoomByCode(b.dataset.rejoin));
+  if (joinBtn) joinBtn.onclick = () => {
+    const code = (document.getElementById('joinCodeInput')?.value || '').trim().toUpperCase();
+    if (!code) { showToast('Enter a room code first', 'warn'); return; }
+    if (!savePlayerName(ui.playerName)) { openJoinNameModal(code); return; }
+    joinRoomByCode(code);
+  };
+  document.querySelectorAll('.rejoin-btn').forEach(b => b.onclick = () => {
+    const code = b.dataset.rejoin;
+    if (!savePlayerName(ui.playerName)) { openJoinNameModal(code); return; }
+    joinRoomByCode(code);
+  });
 
   // Pick Auction
   const bStart = document.getElementById('backToStart');
@@ -4346,7 +4660,7 @@ function bindEvents() {
 
   // Lobby
   const lBack = document.getElementById('lobbyBackBtn');
-  if (lBack) lBack.onclick = () => { transferHostOnLeave(); stopCloudSync(); ui.screen = 'start'; render(); };
+  if (lBack) lBack.onclick = () => { markPresenceOffline(); transferHostOnLeave(); stopCloudSync(); ui.screen = 'start'; render(); };
   const lStart = document.getElementById('lobbyStartBtn');
   if (lStart) lStart.onclick = () => startAuction();
   document.querySelectorAll('.ltab-btn').forEach(b => b.onclick = () => { ui.lobbyTab = b.dataset.ltab; render(); });
@@ -4450,11 +4764,9 @@ function bindEvents() {
     const msgObj = { type: 'msg', sender: me?.name || 'Guest', teamId: me?.teamId, text: txt, time: nowTime(), ts: Date.now() };
     room.chat.push(msgObj);
     ui.chatDraft = '';
-    if (inp) inp.value = '';
+    if (inp) { inp.value = ''; inp.blur(); }
     if (onlineDbUrl) pushCloudChatMsg(msgObj);
     broadcastRoom(); render();
-    const nextInp = document.getElementById('chatInput');
-    if (nextInp) nextInp.focus();
   };
   const chatInp = document.getElementById('chatInput');
   if (chatInp) {
@@ -4507,7 +4819,7 @@ function bindEvents() {
     };
   });
   const homeBtn = document.getElementById('aucHomeBtn');
-  if (homeBtn) homeBtn.onclick = () => { transferHostOnLeave(); stopLocalTimerTick(); stopCloudSync(); ui.screen = 'start'; render(); };
+  if (homeBtn) homeBtn.onclick = () => { markPresenceOffline(); transferHostOnLeave(); stopLocalTimerTick(); stopCloudSync(); ui.screen = 'start'; render(); };
   const waAuc = document.getElementById('aucWaBtn');
   if (waAuc) waAuc.onclick = () => {
     const url = buildShareUrl(room.code);
@@ -4526,6 +4838,7 @@ function bindEvents() {
   const hMenuBtn = document.getElementById('hostMenuBtn');
   if (hMenuBtn) hMenuBtn.onclick = () => { ui.hostMenuOpen = !ui.hostMenuOpen; render(); };
   document.querySelectorAll('.hact-btn').forEach(b => b.onclick = () => hostAction(b.dataset.hact));
+  document.querySelectorAll('.kick-btn').forEach(b => b.onclick = (e) => { e.stopPropagation(); confirmKickPlayer(b.dataset.kick); });
   const rtmY = document.getElementById('rtmYesBtn');
   if (rtmY) rtmY.onclick = () => handleRtmDecision(true);
   const rtmN = document.getElementById('rtmNoBtn');
@@ -4557,7 +4870,7 @@ function bindEvents() {
   const resBack = document.getElementById('resBackBtn');
   if (resBack) resBack.onclick = () => { ui.screen = 'start'; render(); };
   const h2hBack = document.getElementById('h2hBackBtn');
-  if (h2hBack) h2hBack.onclick = () => { ui.screen = 'results'; render(); };
+  if (h2hBack) h2hBack.onclick = () => { ui.screen = (room && room.status === 'live') ? 'auction' : 'results'; render(); };
   const h2hSwap = document.getElementById('h2hSwapBtn');
   if (h2hSwap) h2hSwap.onclick = () => { const tmp = ui.h2hA; ui.h2hA = ui.h2hB; ui.h2hB = tmp; render(); };
   const selA = document.getElementById('selH2HA');
@@ -4571,31 +4884,33 @@ const urlParams = new URLSearchParams(window.location.search);
 const paramDb = urlParams.get('db');
 if (paramDb) setOnlineDbUrl(paramDb);
 const paramRoom = urlParams.get('room') || (window.location.hash.startsWith('#room=') ? window.location.hash.replace('#room=', '').trim() : '');
-if (paramRoom) {
-  if (!ui.playerName || ui.playerName === 'HOST') ui.playerName = 'Player ' + CLIENT_ID.slice(-3).toUpperCase();
-  joinRoomByCode(paramRoom);
-}
 setInterval(() => { if (room && pruneChat(room)) { saveRoomToStorage(room); render(); } }, 15000);
 render();
+if (paramRoom) {
+  openJoinNameModal(paramRoom);
+}
+window.addEventListener('load', () => { try { if (window.lucide) lucide.createIcons(); } catch (e) {} });
 </script>
 
 <script type="module">
-  try {
-    const { initializeApp } = await import("https://www.gstatic.com/firebasejs/13.5.0/firebase-app.js");
-    const { getAnalytics } = await import("https://www.gstatic.com/firebasejs/13.5.0/firebase-analytics.js");
-    const firebaseConfig = {
-      apiKey: "AIzaSyA6lJx121e5yYpTH79iRVJGpQuBgx-4x6w",
-      authDomain: "reprt2026.firebaseapp.com",
-      databaseURL: "https://reprt2026-default-rtdb.firebaseio.com",
-      projectId: "reprt2026",
-      storageBucket: "reprt2026.firebasestorage.app",
-      messagingSenderId: "376557280918",
-      appId: "1:376557280918:web:5b0d359e236f2148326cb7",
-      measurementId: "G-GLJX8FQKCT"
-    };
-    const app = initializeApp(firebaseConfig);
-    getAnalytics(app);
-  } catch (e) {}
+  (async () => {
+    try {
+      const { initializeApp } = await import("https://www.gstatic.com/firebasejs/13.5.0/firebase-app.js");
+      const { getAnalytics } = await import("https://www.gstatic.com/firebasejs/13.5.0/firebase-analytics.js");
+      const firebaseConfig = {
+        apiKey: "AIzaSyA6lJx121e5yYpTH79iRVJGpQuBgx-4x6w",
+        authDomain: "reprt2026.firebaseapp.com",
+        databaseURL: "https://reprt2026-default-rtdb.firebaseio.com",
+        projectId: "reprt2026",
+        storageBucket: "reprt2026.firebasestorage.app",
+        messagingSenderId: "376557280918",
+        appId: "1:376557280918:web:5b0d359e236f2148326cb7",
+        measurementId: "G-GLJX8FQKCT"
+      };
+      const app = initializeApp(firebaseConfig);
+      getAnalytics(app);
+    } catch (e) {}
+  })();
 </script>
 </body>
 </html>

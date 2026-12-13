@@ -1116,13 +1116,10 @@ ui.playerName = '';
 // REALTIME MULTI-TAB SYNC (BroadcastChannel + localStorage)
 // ============================================================
 const USER_CHAT_TTL_MS = 12 * 60 * 1000; // User chats auto-clear after 12 minutes
-const SOLD_CHAT_TTL_MS = 2 * 60 * 1000;  // Sold & RTM updates stay in Live Chat for 2 minutes
 
 function isChatEntryAlive(c, now) {
   if (!c || !c.ts) return false;
-  if (c.type === 'msg') return (now - c.ts) < USER_CHAT_TTL_MS;
-  if (c.type === 'sold') return (now - c.ts) < SOLD_CHAT_TTL_MS;
-  return false;
+  return c.type === 'msg' && (now - c.ts) < USER_CHAT_TTL_MS;
 }
 
 function pruneChat(r) {
@@ -1172,6 +1169,7 @@ function normalizeRoomState(r) {
   r.bidHistoryStack = Array.isArray(r.bidHistoryStack) ? r.bidHistoryStack.filter(Boolean) : Object.values(r.bidHistoryStack || {}).filter(Boolean);
   r.chat = Array.isArray(r.chat) ? r.chat.filter(Boolean) : Object.values(r.chat || {}).filter(Boolean);
   r.kickedCids = Array.isArray(r.kickedCids) ? r.kickedCids.filter(Boolean) : Object.values(r.kickedCids || {}).filter(Boolean);
+  r.rtmQueue = Array.isArray(r.rtmQueue) ? r.rtmQueue.filter(Boolean) : Object.values(r.rtmQueue || {}).filter(Boolean);
   r.rtmEnabled = r.rtmEnabled !== false;
   if (!r.teams || typeof r.teams !== 'object') r.teams = {};
   TEAMS.forEach(t => {
@@ -1492,7 +1490,7 @@ function applyGuestActionOnHost(act) {
       }
     }
   } else if (type === 'rtm') {
-    if (room.rtmPending) {
+    if (room.rtmPending && (!_g(payload,'playerId') || payload.playerId === room.rtmPending.playerId)) {
       const memTid = _g(room.members.find(m => m.cid === cid),'teamId');
       const stg = _g(payload,'stage') || room.rtmPending.stage || 'ask_rtm';
       const isWinnerOwner = (memTid === room.rtmPending.winnerTeamId) || (_g(room.teams[room.rtmPending.winnerTeamId],'ownerCid') === cid);
@@ -1502,15 +1500,19 @@ function applyGuestActionOnHost(act) {
     }
   } else if (type === 'proposeTrade') {
     const mem = room.members.find(m => m.cid === cid);
-    if (mem && mem.teamId && payload) {
-      const res = submitTradeProposal(mem.teamId, payload.toTeamId, payload.dealType, payload.wantPlayerName, payload.offerPlayerName, Number(payload.cash || 0), true);
-      if (res.ok) changed = true;
+    const ownedTeam = TEAMS.find(t => _g(room.teams[t.id],'ownerCid') === cid);
+    const guestTid = _g(mem,'teamId') || _g(ownedTeam,'id');
+    if (guestTid && payload) {
+      const res = submitTradeProposal(guestTid, payload.toTeamId, payload.dealType, payload.wantPlayerName, payload.offerPlayerName, Number(payload.cash || 0), true);
+      if (res.ok) { saveRoomToStorage(room, true); changed = true; }
     }
   } else if (type === 'respondTrade') {
     const mem = room.members.find(m => m.cid === cid);
-    if (mem && mem.teamId && _g(payload,'tradeId')) {
-      const res = respondToTrade(payload.tradeId, mem.teamId, !!payload.accept, true);
-      if (res.ok) changed = true;
+    const ownedTeam = TEAMS.find(t => _g(room.teams[t.id],'ownerCid') === cid);
+    const guestTid = _g(mem,'teamId') || _g(ownedTeam,'id');
+    if (guestTid && _g(payload,'tradeId')) {
+      const res = respondToTrade(payload.tradeId, guestTid, !!payload.accept, true);
+      if (res.ok) { saveRoomToStorage(room, true); changed = true; }
     }
   }
   return changed;
@@ -5109,6 +5111,22 @@ const SOLD_MUSIC_B64 = [
 ].join('');
 let bgAudioEl = null;
 let soldAudioEl = null;
+let bgAudioBuf = null;
+let soldAudioBuf = null;
+let bgDecodePromise = null;
+let soldDecodePromise = null;
+let bgSourceNode = null;
+let bgGainNode = null;
+let soldSourceNode = null;
+let soldGainNode = null;
+
+function b64ToArrayBuffer(b64) {
+  const bin = atob(b64);
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
 
 function ensureAudioElements() {
   if (!bgAudioEl && typeof Audio !== 'undefined') {
@@ -5122,24 +5140,61 @@ function ensureAudioElements() {
   }
 }
 
-function ensureDecodedBuffers() { ensureAudioElements(); }
+function ensureDecodedBuffers() {
+  const ctx = getAudioCtx();
+  if (!ctx || typeof ctx.decodeAudioData !== 'function') {
+    ensureAudioElements();
+    return;
+  }
+  if (!bgAudioBuf && !bgDecodePromise) {
+    bgDecodePromise = new Promise(resolve => {
+      try {
+        const ab = b64ToArrayBuffer(BG_MUSIC_B64);
+        const p = ctx.decodeAudioData(ab, buf => { bgAudioBuf = buf; resolve(buf); }, () => resolve(null));
+        if (p && typeof p.then === 'function') p.then(buf => { bgAudioBuf = buf; resolve(buf); }).catch(() => resolve(null));
+      } catch (e) { resolve(null); }
+    });
+  }
+  if (!soldAudioBuf && !soldDecodePromise) {
+    soldDecodePromise = new Promise(resolve => {
+      try {
+        const ab = b64ToArrayBuffer(SOLD_MUSIC_B64);
+        const p = ctx.decodeAudioData(ab, buf => { soldAudioBuf = buf; resolve(buf); }, () => resolve(null));
+        if (p && typeof p.then === 'function') p.then(buf => { soldAudioBuf = buf; resolve(buf); }).catch(() => resolve(null));
+      } catch (e) { resolve(null); }
+    });
+  }
+}
 
+// Perceptual quadratic volume curve (works identically on iOS/Android/Mi Browser via Web Audio GainNode)
 function effectiveVol() {
   if (!ui.soundOn) return 0;
-  return Math.max(0, Math.min(1, (Number(ui.volume) || 0) / 100));
+  const n = Math.max(0, Math.min(1, (Number(ui.volume) || 0) / 100));
+  return n <= 0 ? 0 : Math.pow(n, 2.2);
 }
 
 function effectiveBgVol() {
   if (!ui.soundOn) return 0;
-  return Math.max(0, Math.min(1, (Number(ui.bgVolume) || 0) / 100));
+  const n = Math.max(0, Math.min(1, (Number(ui.bgVolume) || 0) / 100));
+  return n <= 0 ? 0 : Math.pow(n, 2.2);
 }
 
 function applyAudioVolume() {
+  const ctx = getAudioCtx();
+  const now = ctx ? ctx.currentTime : 0;
+  const vBg = effectiveBgVol();
+  const vSold = effectiveVol();
+  if (bgGainNode && ctx) {
+    try { bgGainNode.gain.setTargetAtTime(vBg, now, 0.02); } catch (e) { try { bgGainNode.gain.value = vBg; } catch (e2) {} }
+  }
+  if (soldGainNode && ctx) {
+    try { soldGainNode.gain.setTargetAtTime(vSold, now, 0.02); } catch (e) { try { soldGainNode.gain.value = vSold; } catch (e2) {} }
+  }
   if (bgAudioEl) {
-    try { bgAudioEl.volume = effectiveBgVol(); } catch (e) {}
+    try { bgAudioEl.volume = vBg; } catch (e) {}
   }
   if (soldAudioEl) {
-    try { soldAudioEl.volume = effectiveVol(); } catch (e) {}
+    try { soldAudioEl.volume = vSold; } catch (e) {}
   }
 }
 
@@ -5159,9 +5214,32 @@ function setBgVolume(val) {
 }
 
 function stopBgMusic() {
+  if (bgSourceNode) {
+    try { bgSourceNode.stop(); } catch (e) {}
+    try { bgSourceNode.disconnect(); } catch (e) {}
+    bgSourceNode = null;
+  }
   if (bgAudioEl) {
     try { bgAudioEl.pause(); } catch (e) {}
   }
+}
+
+function startWebAudioBg(ctx, buf) {
+  if (!ctx || !buf || bgSourceNode) return;
+  try {
+    if (!bgGainNode) {
+      bgGainNode = ctx.createGain();
+      bgGainNode.connect(ctx.destination);
+    }
+    bgGainNode.gain.setValueAtTime(effectiveBgVol(), ctx.currentTime);
+    const srcNode = ctx.createBufferSource();
+    srcNode.buffer = buf;
+    srcNode.loop = true;
+    srcNode.connect(bgGainNode);
+    srcNode.onended = () => { if (bgSourceNode === srcNode) bgSourceNode = null; };
+    srcNode.start(0);
+    bgSourceNode = srcNode;
+  } catch (e) {}
 }
 
 function syncBackgroundMusic() {
@@ -5169,6 +5247,23 @@ function syncBackgroundMusic() {
   if (!shouldPlayBg) {
     stopBgMusic();
     return;
+  }
+  const ctx = getAudioCtx();
+  if (ctx && typeof ctx.decodeAudioData === 'function') {
+    if (ctx.state === 'suspended') { try { ctx.resume(); } catch (e) {} }
+    ensureDecodedBuffers();
+    if (bgAudioBuf) {
+      applyAudioVolume();
+      if (!bgSourceNode) startWebAudioBg(ctx, bgAudioBuf);
+      return;
+    }
+    if (bgDecodePromise) {
+      bgDecodePromise.then(buf => {
+        const stillPlay = ui.soundOn && ui.bgVolume > 0 && (ui.screen === 'lobby' || ui.screen === 'h2h' || ui.screen === 'results');
+        if (buf && stillPlay && !bgSourceNode) startWebAudioBg(ctx, buf);
+      });
+      return;
+    }
   }
   ensureAudioElements();
   if (!bgAudioEl) return;
@@ -5181,8 +5276,45 @@ function syncBackgroundMusic() {
   } catch (e) {}
 }
 
+function playWebAudioSold(ctx, buf) {
+  if (!ctx || !buf) return;
+  try {
+    if (soldSourceNode) {
+      try { soldSourceNode.stop(); } catch (e) {}
+      try { soldSourceNode.disconnect(); } catch (e) {}
+      soldSourceNode = null;
+    }
+    if (!soldGainNode) {
+      soldGainNode = ctx.createGain();
+      soldGainNode.connect(ctx.destination);
+    }
+    soldGainNode.gain.setValueAtTime(effectiveVol(), ctx.currentTime);
+    const srcNode = ctx.createBufferSource();
+    srcNode.buffer = buf;
+    srcNode.connect(soldGainNode);
+    srcNode.onended = () => { if (soldSourceNode === srcNode) soldSourceNode = null; };
+    srcNode.start(0);
+    soldSourceNode = srcNode;
+  } catch (e) {}
+}
+
 function playStadiumSoldMusic() {
   if (!ui.soundOn || ui.volume <= 0) return;
+  const ctx = getAudioCtx();
+  if (ctx && typeof ctx.decodeAudioData === 'function') {
+    if (ctx.state === 'suspended') { try { ctx.resume(); } catch (e) {} }
+    ensureDecodedBuffers();
+    if (soldAudioBuf) {
+      playWebAudioSold(ctx, soldAudioBuf);
+      return;
+    }
+    if (soldDecodePromise) {
+      soldDecodePromise.then(buf => {
+        if (buf && ui.soundOn && ui.volume > 0) playWebAudioSold(ctx, buf);
+      });
+      return;
+    }
+  }
   ensureAudioElements();
   if (!soldAudioEl) return;
   try {
@@ -5969,6 +6101,14 @@ function placeBid(inc) {
   render();
 }
 
+function advanceRtmQueue() {
+  if (!room) return;
+  if (!Array.isArray(room.rtmQueue)) room.rtmQueue = [];
+  if (!room.rtmPending && room.rtmQueue.length > 0) {
+    room.rtmPending = room.rtmQueue.shift();
+  }
+}
+
 function resolveCurrentPlayer() {
   const player = room.pool.find(p => p.id === room.currentPlayerId);
   if (!player) return;
@@ -5977,17 +6117,17 @@ function resolveCurrentPlayer() {
     const prevId = player.prevTeam;
     if (room.rtmEnabled !== false && prevId && prevId !== room.leadingTeamId && _g(room.teams[prevId],'ownerCid') && room.teams[prevId].rtmLeft > 0) {
       if (canBid(prevId, player, room.currentBid, true).ok) {
-        // If an earlier RTM is still unresolved, auto-settle it to its winning bidder before opening the new RTM
-        if (room.rtmPending) {
-          const oldRtm = room.rtmPending;
-          const oldP = room.pool.find(p => p.id === oldRtm.playerId);
-          room.rtmPending = null;
-          if (oldP) finalizeSale(oldP, oldRtm.winnerTeamId, oldRtm.finalPrice || oldRtm.price, false);
-        }
         player.status = 'rtm_pending';
-        room.rtmPending = { stage: 'ask_rtm', playerId: player.id, winnerTeamId: room.leadingTeamId, price: room.currentBid, finalPrice: room.currentBid, eligibleTeamId: prevId };
-        // Intermediate RTM is private to the 2 teams; final result posts to Live Chat
+        const rtmItem = { stage: 'ask_rtm', playerId: player.id, winnerTeamId: room.leadingTeamId, price: room.currentBid, finalPrice: room.currentBid, eligibleTeamId: prevId };
+        // Never auto-cancel an active RTM! Queue subsequent RTMs so every RTM completes permanently
+        if (room.rtmPending) {
+          if (!Array.isArray(room.rtmQueue)) room.rtmQueue = [];
+          room.rtmQueue.push(rtmItem);
+        } else {
+          room.rtmPending = rtmItem;
+        }
         pickNextRandomPlayer();
+        saveRoomToStorage(room, true);
         broadcastRoom();
         render();
         return;
@@ -6004,23 +6144,34 @@ function resolveCurrentPlayer() {
   }
 }
 
-function finalizeSale(player, teamId, price, advanceNext = true, soldNote = '') {
+function finalizeSale(player, teamId, price, advanceNext = true, soldNote = '', isRtm = false) {
   const ts = room.teams[teamId];
+  if (!player || !ts) return;
+  // Duplicate-sale guard: never overwrite an already finalized player
+  if (player.status === 'sold' && player.soldTo) return;
+  const cleanPrice = Math.max(0, Math.round((Number(price) || 0) * 100) / 100);
   player.status = 'sold';
   player.soldTo = teamId;
-  player.soldPrice = price;
-  ts.purse = Math.max(0, Math.round((ts.purse - price) * 100) / 100);
-  ts.squad.push({ name: player.name, role: player.role, os: player.os, price, retained: false, marquee: !!(player.set && player.set.startsWith('Marquee')) });
+  player.soldPrice = cleanPrice;
+  player.rtm = !!isRtm;
+  ts.purse = Math.max(0, Math.round((ts.purse - cleanPrice) * 100) / 100);
+  if (!ts.squad.some(p => p.name === player.name)) {
+    ts.squad.push({
+      name: player.name,
+      role: player.role,
+      os: player.os,
+      price: cleanPrice,
+      retained: false,
+      rtm: !!isRtm,
+      marquee: !!(player.set && player.set.startsWith('Marquee'))
+    });
+  }
   const ant = TEAM_ANTHEMS[teamId];
-  const chatLine = soldNote || `${player.name} sold to ${teamId} for ${fmtCr(price)}`;
-  pruneChat(room);
-  const soldMsg = { type: 'sold', teamId, text: chatLine, time: nowTime(), ts: Date.now() };
-  room.chat.push(soldMsg);
-  if (onlineDbUrl) pushCloudChatMsg(soldMsg);
-  setLiveEvent({ type: 'sys', text: `🎵 ${ant ? ant.chant + ' · ' : ''}SOLD! ${player.name} to ${teamById(teamId).short} for ${fmtCr(price)}`, teamId, time: nowTime() });
+  setLiveEvent({ type: 'sys', text: `🎵 ${ant ? ant.chant + ' · ' : ''}${isRtm ? 'RTM SOLD! ' : 'SOLD! '}${player.name} to ${teamById(teamId).short} for ${fmtCr(cleanPrice)}`, teamId, time: nowTime() });
   playTeamAnthem(teamId);
-  showSoldAnthemToast(teamId, player.name, price);
+  showSoldAnthemToast(teamId, player.name, cleanPrice);
   if (advanceNext || !room.currentPlayerId) pickNextRandomPlayer();
+  saveRoomToStorage(room, true);
   broadcastRoom();
   render();
 }
@@ -6047,6 +6198,7 @@ function processRtmActionOnHost(stage, payload) {
   if (stage === 'ask_rtm' && rtm.stage === 'ask_rtm') {
     if (!payload.useRtm) {
       room.rtmPending = null;
+      advanceRtmQueue();
       finalizeSale(player, rtm.winnerTeamId, rtm.price, false);
       return true;
     }
@@ -6094,11 +6246,13 @@ function processRtmActionOnHost(stage, payload) {
       }
       room.rtmPending = null;
       room.teams[rtm.eligibleTeamId].rtmLeft = Math.max(0, room.teams[rtm.eligibleTeamId].rtmLeft - 1);
-      finalizeSale(player, rtm.eligibleTeamId, finalPrice, false, `RTM ✅ ${player.name} sold to ${rtm.eligibleTeamId} for ${fmtCr(finalPrice)}`);
+      advanceRtmQueue();
+      finalizeSale(player, rtm.eligibleTeamId, finalPrice, false, '', true);
       return true;
     } else {
       room.rtmPending = null;
-      finalizeSale(player, rtm.winnerTeamId, finalPrice, false, `RTM declined · ${player.name} sold to ${rtm.winnerTeamId} for ${fmtCr(finalPrice)}`);
+      advanceRtmQueue();
+      finalizeSale(player, rtm.winnerTeamId, finalPrice, false, '', false);
       return true;
     }
   }
@@ -6119,7 +6273,7 @@ function handleRtmDecision(useRtm) {
   if (!room || !room.rtmPending || room.rtmPending.stage !== 'ask_rtm') return;
   if (!canActOnTeam(room.rtmPending.eligibleTeamId)) return;
   if (onlineDbUrl && !isRunner()) {
-    sendCloudAction('rtm', { stage: 'ask_rtm', useRtm });
+    sendCloudAction('rtm', { stage: 'ask_rtm', useRtm, playerId: room.rtmPending.playerId });
     showToast(useRtm ? 'RTM applied! Waiting for final offer…' : 'Passed RTM');
     return;
   }
@@ -6136,7 +6290,7 @@ function handleRtmCounterOffer(offerPrice) {
     if (!chk.ok) { showToast(chk.reason, 'warn'); return; }
   }
   if (onlineDbUrl && !isRunner()) {
-    sendCloudAction('rtm', { stage: 'counter_offer', offerPrice: cleanOffer });
+    sendCloudAction('rtm', { stage: 'counter_offer', offerPrice: cleanOffer, playerId: room.rtmPending.playerId });
     showToast(`Final offer ${fmtCr(cleanOffer)} sent!`);
     return;
   }
@@ -6152,7 +6306,7 @@ function handleRtmFinalApproval(approve) {
     if (!chk.ok) { showToast(`Cannot approve RTM: ${chk.reason}`, 'warn'); return; }
   }
   if (onlineDbUrl && !isRunner()) {
-    sendCloudAction('rtm', { stage: 'confirm_rtm', approve });
+    sendCloudAction('rtm', { stage: 'confirm_rtm', approve, playerId: room.rtmPending.playerId });
     showToast(approve ? 'RTM approval sent!' : 'Declined RTM');
     return;
   }
@@ -6567,17 +6721,21 @@ function validateTradeExecution(tr) {
 }
 
 function executeApprovedTrade(tr) {
+  if (!tr || tr.locked || tr.status === 'accepted') return { ok: false, reason: 'Trade already completed and locked' };
   const chk = validateTradeExecution(tr);
   if (!chk.ok) return chk;
   const fromTs = room.teams[tr.fromTeamId];
   const toTs = room.teams[tr.toTeamId];
   const cash = Math.max(0, Math.round((Number(tr.cash) || 0) * 100) / 100);
   const [wantPlayer] = toTs.squad.splice(chk.wantIdx, 1);
+  const movedNames = [wantPlayer.name];
 
   if (tr.dealType === 'cash') {
     fromTs.purse = Math.max(0, Math.round((fromTs.purse - cash) * 100) / 100);
     toTs.purse = Math.round((toTs.purse + cash) * 100) / 100;
     fromTs.squad.push({ ...wantPlayer, price: cash, traded: true });
+    const poolP = (room.pool || []).find(p => p.name === wantPlayer.name);
+    if (poolP) { poolP.soldTo = tr.fromTeamId; poolP.soldPrice = cash; poolP.status = 'sold'; }
     setLiveEvent({
       type: 'sys',
       teamId: tr.fromTeamId,
@@ -6586,12 +6744,17 @@ function executeApprovedTrade(tr) {
     });
   } else {
     const [offerPlayer] = fromTs.squad.splice(chk.offerIdx, 1);
+    movedNames.push(offerPlayer.name);
     if (cash > 0) {
       fromTs.purse = Math.max(0, Math.round((fromTs.purse - cash) * 100) / 100);
       toTs.purse = Math.round((toTs.purse + cash) * 100) / 100;
     }
     fromTs.squad.push({ ...wantPlayer, traded: true });
     toTs.squad.push({ ...offerPlayer, traded: true });
+    const poolWant = (room.pool || []).find(p => p.name === wantPlayer.name);
+    if (poolWant) { poolWant.soldTo = tr.fromTeamId; poolWant.status = 'sold'; }
+    const poolOffer = (room.pool || []).find(p => p.name === offerPlayer.name);
+    if (poolOffer) { poolOffer.soldTo = tr.toTeamId; poolOffer.status = 'sold'; }
     const cashTxt = cash > 0 ? ` + ${fmtCr(cash)}` : '';
     setLiveEvent({
       type: 'sys',
@@ -6601,6 +6764,18 @@ function executeApprovedTrade(tr) {
     });
   }
   tr.status = 'accepted';
+  tr.locked = true;
+  tr.completedAt = Date.now();
+  // Auto-cancel any other pending offers involving the permanently transferred player(s)
+  (room.trades || []).forEach(other => {
+    if (other.id !== tr.id && other.status === 'pending') {
+      if (movedNames.includes(other.wantPlayerName) || (other.offerPlayerName && movedNames.includes(other.offerPlayerName))) {
+        other.status = 'cancelled';
+        other.note = 'Player already traded in another completed deal';
+      }
+    }
+  });
+  saveRoomToStorage(room, true);
   playTone(880, 0.14);
   return { ok: true };
 }
@@ -6685,17 +6860,22 @@ function submitTradeProposal(fromTeamId, toTeamId, dealType, wantPlayerName, off
 function respondToTrade(tradeId, responderTeamId, accept, silent = false) {
   if (!room || !Array.isArray(room.trades)) return { ok: false };
   const tr = room.trades.find(t => t.id === tradeId);
-  if (!tr || tr.status !== 'pending') return { ok: false };
-  if (tr.toTeamId !== responderTeamId && tr.fromTeamId !== responderTeamId && !isHost()) return { ok: false };
+  if (!tr || tr.status !== 'pending' || tr.locked) return { ok: false, reason: 'Trade is already finalized and cannot be reversed' };
 
-  // Cancel by sender
+  // Cancel by sending team while still pending
   if (!accept && tr.fromTeamId === responderTeamId) {
     tr.status = 'cancelled';
-    if (!silent) showToast('Trade offer cancelled');
+    saveRoomToStorage(room, true);
+    if (!silent) showToast('Sent offer cancelled');
     return { ok: true };
+  }
+  // Only the receiving team (toTeamId) can approve or decline an incoming offer
+  if (tr.toTeamId !== responderTeamId) {
+    return { ok: false, reason: 'Only the receiving team can approve or decline this offer' };
   }
   if (!accept) {
     tr.status = 'rejected';
+    saveRoomToStorage(room, true);
     setLiveEvent({ type: 'sys', teamId: tr.toTeamId, text: `${teamById(tr.toTeamId).short} declined trade from ${teamById(tr.fromTeamId).short}`, time: nowTime() });
     if (!silent) showToast('Trade offer declined');
     return { ok: true };
@@ -6705,7 +6885,7 @@ function respondToTrade(tradeId, responderTeamId, accept, silent = false) {
     if (!silent) showToast(res.reason, 'warn');
     return res;
   }
-  if (!silent) showToast('Trade completed! 🤝');
+  if (!silent) showToast('Trade approved permanently! 🔒🤝');
   return { ok: true };
 }
 
@@ -6737,9 +6917,10 @@ function openTradeModal() {
   }
 
   const allTrades = room.trades || [];
-  const incoming = allTrades.filter(t => t.toTeamId === myTid && t.status === 'pending');
-  const myHistory = allTrades.filter(t => t.fromTeamId === myTid || t.toTeamId === myTid).slice(0, 15);
-  if (incoming.length > 0 && tradeUi.tab !== 'propose') tradeUi.tab = 'offers';
+  const incomingPending = allTrades.filter(t => t.toTeamId === myTid && t.status === 'pending');
+  const sentPending = allTrades.filter(t => t.fromTeamId === myTid && t.status === 'pending');
+  const pastTrades = allTrades.filter(t => (t.fromTeamId === myTid || t.toTeamId === myTid) && t.status !== 'pending').slice(0, 15);
+  const totalOffersCount = incomingPending.length + sentPending.length + pastTrades.length;
 
   openModal(`
     <div class="p-4 border-b border-[#332d1e] flex items-center justify-between">
@@ -6748,7 +6929,7 @@ function openTradeModal() {
     </div>
     <div class="px-4 pt-3 grid grid-cols-2 gap-1.5">
       <button id="trTabPropose" class="btn-sm rounded-xl text-xs font-bold ${tradeUi.tab === 'propose' ? 'bg-yellow-400 text-zinc-950' : 'bg-[#272318] text-zinc-300'}">Propose Trade</button>
-      <button id="trTabOffers" class="btn-sm rounded-xl text-xs font-bold ${tradeUi.tab === 'offers' ? 'bg-yellow-400 text-zinc-950' : 'bg-[#272318] text-zinc-300'}">Offers ${incoming.length ? `(${incoming.length} new)` : `(${myHistory.length})`}</button>
+      <button id="trTabOffers" class="btn-sm rounded-xl text-xs font-bold ${tradeUi.tab === 'offers' ? 'bg-yellow-400 text-zinc-950' : 'bg-[#272318] text-zinc-300'}">Offers ${incomingPending.length ? `(${incomingPending.length} pending)` : `(${totalOffersCount})`}</button>
     </div>
     <div class="p-4 space-y-3 text-xs overflow-y-auto scrollbar-thin max-h-[68vh]">
       ${tradeUi.tab === 'propose' ? `
@@ -6786,38 +6967,82 @@ function openTradeModal() {
           <button id="trSendBtn" class="w-full py-3 rounded-xl bg-[#facc15] text-zinc-950 font-black text-xs shadow-lg">Send Trade Offer →</button>
         `}
       ` : `
-        ${myHistory.length === 0 ? `<div class="text-center text-zinc-400 py-6">No trade offers yet.</div>` : myHistory.map(tr => {
-          const fromT = teamById(tr.fromTeamId);
-          const toT = teamById(tr.toTeamId);
-          const isIncoming = tr.toTeamId === myTid && tr.status === 'pending';
-          const isMinePending = tr.fromTeamId === myTid && tr.status === 'pending';
-          const stBadge = tr.status === 'accepted' ? '<span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 text-[10px] font-bold">APPROVED</span>'
-            : tr.status === 'rejected' ? '<span class="px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 text-[10px] font-bold">DECLINED</span>'
-            : tr.status === 'cancelled' ? '<span class="px-1.5 py-0.5 rounded bg-[#272318] text-zinc-400 text-[10px] font-bold">CANCELLED</span>'
-            : '<span class="px-1.5 py-0.5 rounded bg-yellow-500/20 text-yellow-300 text-[10px] font-bold">PENDING</span>';
-          return `
-            <div class="p-3 rounded-xl bg-[#13110c] border ${isIncoming ? 'border-yellow-400' : 'border-[#332d1e]'} space-y-2">
-              <div class="flex items-center justify-between gap-2">
-                <span class="font-extrabold">${fromT.emoji} ${fromT.short} → ${toT.emoji} ${toT.short}</span>
-                ${stBadge}
-              </div>
-              <div class="text-zinc-300">
-                ${tr.dealType === 'cash'
-                  ? `Wants <strong>${tr.wantPlayerName}</strong> for <strong class="text-emerald-400">${fmtCr(tr.cash)}</strong>`
-                  : `Swap: <strong>${tr.offerPlayerName}</strong>${tr.cash > 0 ? ` + <strong class="text-emerald-400">${fmtCr(tr.cash)}</strong>` : ''} ↔ <strong>${tr.wantPlayerName}</strong>`}
-              </div>
-              ${tr.note ? `<div class="text-[11px] text-zinc-400">${tr.note}</div>` : ''}
-              ${isIncoming ? `
-                <div class="grid grid-cols-2 gap-2 pt-1">
-                  <button data-trrej="${tr.id}" class="tr-rej btn-xs rounded-lg bg-[#272318] text-red-400 font-bold">Decline</button>
-                  <button data-tracc="${tr.id}" class="tr-acc btn-xs rounded-lg bg-emerald-600 text-white font-extrabold">Approve Trade ✓</button>
+        <div class="space-y-3">
+          <div>
+            <div class="text-[11px] font-extrabold uppercase text-yellow-400 mb-1.5">📥 Approval Pending Offers (${incomingPending.length})</div>
+            ${incomingPending.length === 0 ? `<div class="p-3 rounded-xl bg-[#13110c] border border-[#332d1e] text-zinc-500 text-center text-[11px]">No incoming offers waiting for your approval.</div>` : incomingPending.map(tr => {
+              const fromT = teamById(tr.fromTeamId);
+              const toT = teamById(tr.toTeamId);
+              return `
+                <div class="p-3 rounded-xl bg-[#13110c] border border-yellow-400 space-y-2 mb-2">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-extrabold">${fromT.emoji} ${fromT.short} → ${toT.emoji} ${toT.short}</span>
+                    <span class="px-1.5 py-0.5 rounded bg-yellow-500/20 text-yellow-300 text-[10px] font-bold">APPROVAL PENDING</span>
+                  </div>
+                  <div class="text-zinc-200">
+                    ${tr.dealType === 'cash'
+                      ? `Wants <strong>${tr.wantPlayerName}</strong> for <strong class="text-emerald-400">${fmtCr(tr.cash)}</strong>`
+                      : `Swap: <strong>${tr.offerPlayerName}</strong>${tr.cash > 0 ? ` + <strong class="text-emerald-400">${fmtCr(tr.cash)}</strong>` : ''} ↔ <strong>${tr.wantPlayerName}</strong>`}
+                  </div>
+                  <div class="text-[10px] text-zinc-400">Once approved, transfer is permanent till H2H &amp; cannot be reversed.</div>
+                  <div class="grid grid-cols-2 gap-2 pt-1">
+                    <button data-trrej="${tr.id}" class="tr-rej btn-xs rounded-lg bg-[#272318] text-red-400 font-bold">Decline</button>
+                    <button data-tracc="${tr.id}" class="tr-acc btn-xs rounded-lg bg-emerald-600 text-white font-extrabold">Approve Trade ✓</button>
+                  </div>
                 </div>
-              ` : isMinePending ? `
-                <button data-trrej="${tr.id}" class="tr-rej btn-xs w-full rounded-lg bg-[#272318] text-zinc-400 font-bold">Cancel Offer</button>
-              ` : ''}
+              `;
+            }).join('')}
+          </div>
+
+          <div>
+            <div class="text-[11px] font-extrabold uppercase text-sky-400 mb-1.5">📤 Sent Offers (${sentPending.length})</div>
+            ${sentPending.length === 0 ? `<div class="p-3 rounded-xl bg-[#13110c] border border-[#332d1e] text-zinc-500 text-center text-[11px]">No active sent offers waiting for response.</div>` : sentPending.map(tr => {
+              const fromT = teamById(tr.fromTeamId);
+              const toT = teamById(tr.toTeamId);
+              return `
+                <div class="p-3 rounded-xl bg-[#13110c] border border-[#332d1e] space-y-2 mb-2">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-extrabold">${fromT.emoji} ${fromT.short} → ${toT.emoji} ${toT.short}</span>
+                    <span class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[10px] font-bold">WAITING</span>
+                  </div>
+                  <div class="text-zinc-300">
+                    ${tr.dealType === 'cash'
+                      ? `Offered <strong class="text-emerald-400">${fmtCr(tr.cash)}</strong> for <strong>${tr.wantPlayerName}</strong>`
+                      : `Swap: <strong>${tr.offerPlayerName}</strong>${tr.cash > 0 ? ` + <strong class="text-emerald-400">${fmtCr(tr.cash)}</strong>` : ''} ↔ <strong>${tr.wantPlayerName}</strong>`}
+                  </div>
+                  <button data-trrej="${tr.id}" class="tr-rej btn-xs w-full rounded-lg bg-[#272318] text-zinc-400 font-bold">Cancel Offer</button>
+                </div>
+              `;
+            }).join('')}
+          </div>
+
+          ${pastTrades.length ? `
+            <div>
+              <div class="text-[11px] font-extrabold uppercase text-emerald-400 mb-1.5">🔒 Completed &amp; Past Trades (${pastTrades.length})</div>
+              ${pastTrades.map(tr => {
+                const fromT = teamById(tr.fromTeamId);
+                const toT = teamById(tr.toTeamId);
+                const stBadge = tr.status === 'accepted' ? '<span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 text-[10px] font-bold">PERMANENT 🔒</span>'
+                  : tr.status === 'rejected' ? '<span class="px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 text-[10px] font-bold">DECLINED</span>'
+                  : '<span class="px-1.5 py-0.5 rounded bg-[#272318] text-zinc-400 text-[10px] font-bold">CANCELLED</span>';
+                return `
+                  <div class="p-3 rounded-xl bg-[#13110c] border border-[#332d1e] space-y-1.5 mb-2">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="font-extrabold">${fromT.emoji} ${fromT.short} → ${toT.emoji} ${toT.short}</span>
+                      ${stBadge}
+                    </div>
+                    <div class="text-zinc-300">
+                      ${tr.dealType === 'cash'
+                        ? `<strong>${tr.wantPlayerName}</strong> transferred for <strong class="text-emerald-400">${fmtCr(tr.cash)}</strong>`
+                        : `Swap: <strong>${tr.offerPlayerName}</strong>${tr.cash > 0 ? ` + <strong class="text-emerald-400">${fmtCr(tr.cash)}</strong>` : ''} ↔ <strong>${tr.wantPlayerName}</strong>`}
+                    </div>
+                    ${tr.note ? `<div class="text-[11px] text-zinc-400">${tr.note}</div>` : ''}
+                  </div>
+                `;
+              }).join('')}
             </div>
-          `;
-        }).join('')}
+          ` : ''}
+        </div>
       `}
     </div>
   `);
@@ -6857,7 +7082,7 @@ function openTradeModal() {
       if (tradeUi.dealType === 'cash' && cashVal < 0.25) { showToast('Cash offer must be at least ₹0.25 Cr', 'warn'); return; }
       if (tradeUi.dealType === 'swap' && !tradeUi.offerPlayer) { showToast('Select one of your players to swap', 'warn'); return; }
       if (cashVal < 0 || cashVal > (_g(myTs,'purse') || 0)) { showToast(`Not enough purse (${fmtCr(_g(myTs,'purse') || 0)} left)`, 'warn'); return; }
-      if (tradeUi.dealType === 'cash' && (_g(_g(myTs,'squad'),'length') || 0) >= MAX_SQUAD) { showToast(`Squad full (max ${MAX_SQUAD})`, 'warn'); return; }
+      if (tradeUi.dealType === 'cash' && (_g(_g(myTs,'squad'),'length') || 0) >= SQUAD_MAX) { showToast(`Squad full (max ${SQUAD_MAX})`, 'warn'); return; }
       sendCloudAction('proposeTrade', {
         toTeamId: tradeUi.targetTeamId,
         dealType: tradeUi.dealType,
@@ -7278,7 +7503,8 @@ function computeH2HMetrics() {
 // SCREEN RENDERERS
 // ============================================================
 let _lastRenderedScreen = null;
-const _SCROLL_IDS = ['teamsBoardScroll', 'playersBoardScroll', 'chatScroll', 'lobbyPlayersScroll', 'lobbySettingsScroll', 'auctionSettingsScroll', 'resultsScroll', 'h2hScroll'];
+let _forceChatScrollBottom = false;
+const _SCROLL_IDS = ['teamsBoardScroll', 'playersBoardScroll', 'lobbyPlayersScroll', 'lobbySettingsScroll', 'auctionSettingsScroll', 'resultsScroll', 'h2hScroll'];
 
 function render() {
   const sameScreen = (_lastRenderedScreen === ui.screen);
@@ -7290,11 +7516,19 @@ function render() {
   const chatSelEnd = wasChatFocused ? activeEl.selectionEnd : null;
   const prevWinY = sameScreen ? (window.scrollY || (document.documentElement ? document.documentElement.scrollTop : 0) || 0) : 0;
   const savedScrolls = {};
+  let prevChatState = null;
   if (sameScreen) {
     _SCROLL_IDS.forEach(id => {
       const el = document.getElementById(id);
-      if (el && el.scrollTop > 0) savedScrolls[id] = el.scrollTop;
+      if (el) savedScrolls[id] = el.scrollTop;
     });
+    const prevChatEl = document.getElementById('chatScroll');
+    if (prevChatEl) {
+      prevChatState = {
+        scrollTop: prevChatEl.scrollTop,
+        atBottom: (prevChatEl.scrollTop + prevChatEl.clientHeight) >= (prevChatEl.scrollHeight - 28)
+      };
+    }
   }
   const shell = document.getElementById('appShell');
   if (ui.screen === 'start') shell.innerHTML = renderStart();
@@ -7309,12 +7543,21 @@ function render() {
   try { if (window.lucide) lucide.createIcons(); } catch (e) {}
   if (sameScreen) {
     _SCROLL_IDS.forEach(id => {
-      if (savedScrolls[id]) {
+      if (id in savedScrolls) {
         const el = document.getElementById(id);
         if (el) el.scrollTop = savedScrolls[id];
       }
     });
     if (prevWinY > 0) { try { window.scrollTo(0, prevWinY); } catch (e) {} }
+  }
+  const newChatEl = document.getElementById('chatScroll');
+  if (newChatEl) {
+    if (_forceChatScrollBottom || !prevChatState || prevChatState.atBottom) {
+      newChatEl.scrollTop = newChatEl.scrollHeight;
+    } else {
+      newChatEl.scrollTop = prevChatState.scrollTop;
+    }
+    _forceChatScrollBottom = false;
   }
   if (wasChatFocused) {
     const newChatInp = document.getElementById('chatInput');
@@ -7673,39 +7916,22 @@ function renderLobby() {
 function renderChatBox() {
   const me = getMyMember();
   pruneChat(room);
-  const ev = room.liveEvent;
-  const evTeam = ev && ev.teamId ? teamById(ev.teamId) : null;
-  const msgsNewestFirst = [...(room.chat || [])].reverse();
+  const msgs = (room.chat || []).filter(c => c.type === 'msg');
   return `
     <div class="flex-1 min-h-0 flex flex-col">
-      <form id="chatForm" class="flex gap-2 shrink-0 mb-2">
-        <input id="chatInput" type="text" value="${(ui.chatDraft || '').replace(/"/g, '&quot;')}" placeholder="${_g(me,'teamId') ? 'Type a message…' : 'Chat as spectator…'}" class="flex-1 min-w-0 px-3 py-2 rounded-xl bg-[#17150f] border border-[#332d1e] text-xs text-zinc-100 focus:outline-none focus:border-yellow-500" />
-        <button id="chatSendBtn" type="button" class="btn-sm px-3.5 rounded-xl bg-[#facc15] text-zinc-950 font-extrabold text-xs flex items-center gap-1 hover:bg-[#eab308]"><i data-lucide="send" class="w-3.5 h-3.5"></i> Send</button>
-      </form>
-      ${ev ? `
-        <div class="mb-1.5 px-2.5 py-1 rounded-xl bg-[#17150f] border border-[#332d1e] text-[11px] flex items-center gap-1.5 shrink-0">
-          ${evTeam ? `<span class="w-4 h-4 rounded text-[9px] font-black flex items-center justify-center shrink-0" style="background:${evTeam.color};color:${evTeam.text}">${evTeam.letter}</span>` : '<span class="text-yellow-400 shrink-0">⚡</span>'}
-          <span class="truncate text-zinc-300">${ev.type === 'bid' && evTeam ? `<strong style="color:${evTeam.color}">${ev.text.split(' ')[0]}</strong> ${ev.text.split(' ').slice(1).join(' ')}` : ev.text}</span>
-        </div>
-      ` : ''}
       <div id="chatScroll" class="flex-1 min-h-0 overflow-y-auto scrollbar-thin space-y-1.5 pr-1">
-        ${msgsNewestFirst.length ? msgsNewestFirst.map(c => {
+        ${msgs.length ? msgs.map(c => {
           const t = c.teamId ? teamById(c.teamId) : null;
-          if (c.type === 'sold') {
-            return `<div class="text-xs flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-[#17150f] border border-[#332d1e]">
-              <div class="min-w-0 break-words flex items-center gap-1.5">
-                ${t ? `<span class="w-4 h-4 rounded text-[9px] font-black flex items-center justify-center shrink-0" style="background:${t.color};color:${t.text}">${t.letter}</span>` : '<span>🔨</span>'}
-                <span class="font-bold text-emerald-400">${c.text}</span>
-              </div>
-              <span class="text-[10px] text-zinc-500 shrink-0">${c.time || ''}</span>
-            </div>`;
-          }
           return `<div class="text-xs flex items-baseline justify-between gap-2">
             <div class="min-w-0 break-words"><strong style="color:${t ? t.color : '#facc15'}">${t ? t.emoji + ' ' : '💬 '}${c.sender}:</strong> <span class="text-zinc-200">${c.text}</span></div>
             <span class="text-[10px] text-zinc-500 shrink-0">${c.time || ''}</span>
           </div>`;
         }).join('') : '<div class="text-[11px] text-zinc-500 text-center py-3">No messages yet · Chats auto-clear after 12 min</div>'}
       </div>
+      <form id="chatForm" class="flex gap-2 shrink-0 mt-2">
+        <input id="chatInput" type="text" value="${(ui.chatDraft || '').replace(/"/g, '&quot;')}" placeholder="${_g(me,'teamId') ? 'Type a message…' : 'Chat as spectator…'}" class="flex-1 min-w-0 px-3 py-2 rounded-xl bg-[#17150f] border border-[#332d1e] text-xs text-zinc-100 focus:outline-none focus:border-yellow-500" />
+        <button id="chatSendBtn" type="button" class="btn-sm px-3.5 rounded-xl bg-[#facc15] text-zinc-950 font-extrabold text-xs flex items-center gap-1 hover:bg-[#eab308]"><i data-lucide="send" class="w-3.5 h-3.5"></i> Send</button>
+      </form>
     </div>
   `;
 }
@@ -8189,8 +8415,8 @@ function renderH2H() {
     { label: '4. Batting Strength (Top 6)', va: a.ratedCount ? `${a.batAvg}` : 'Unrated', vb: b.ratedCount ? `${b.batAvg}` : 'Unrated', na: a.batAvg, nb: b.batAvg },
     { label: '5. Bowling Strength (Top 5)', va: a.ratedCount ? `${a.bowlAvg}` : 'Unrated', vb: b.ratedCount ? `${b.bowlAvg}` : 'Unrated', na: a.bowlAvg, nb: b.bowlAvg },
     { label: '6. Balance (AR + WK)', va: `${a.arCount} AR · ${a.wkCount} WK`, vb: `${b.arCount} AR · ${b.wkCount} WK`, na: a.bal, nb: b.bal },
-    { label: '8. Price / Rated Player', va: a.pricePerRated !== null ? fmtCr(a.pricePerRated) : 'Unrated', vb: b.pricePerRated !== null ? fmtCr(b.pricePerRated) : 'Unrated', na: a.valScore, nb: b.valScore },
-    { label: '9. Overall Rating (0–100)', va: `${a.overall}`, vb: `${b.overall}`, na: a.overall, nb: b.overall }
+    { label: '7. Price / Rated Player', va: a.pricePerRated !== null ? fmtCr(a.pricePerRated) : 'Unrated', vb: b.pricePerRated !== null ? fmtCr(b.pricePerRated) : 'Unrated', na: a.valScore, nb: b.valScore },
+    { label: '8. Overall Rating (0–100)', va: `${a.overall}`, vb: `${b.overall}`, na: a.overall, nb: b.overall }
   ];
 
   // Written 3-4 sentence verdict from numbers
@@ -8220,7 +8446,7 @@ function renderH2H() {
         <button id="h2hSwapBtn" class="btn-sm px-2.5 rounded-xl bg-[#272318] text-xs font-bold">⇄ Swap</button>
       </div>
 
-      <div class="flex-1 overflow-y-auto scrollbar-thin p-3.5 space-y-3">
+      <div id="h2hScroll" class="flex-1 overflow-y-auto scrollbar-thin p-3.5 space-y-3">
         <!-- Team Chips -->
         <div class="grid grid-cols-2 gap-2">
           <select id="selH2HA" class="px-3 py-2.5 rounded-xl border-2 text-xs font-extrabold" style="background:${a.tInfo.color};color:${a.tInfo.text};border-color:${a.tInfo.color}">
@@ -8443,9 +8669,7 @@ function bindEvents() {
     showToast(`Timer set to ${val}s`);
   };
 
-  // Chat
-  const chatScroll = document.getElementById('chatScroll');
-  if (chatScroll) chatScroll.scrollTop = chatScroll.scrollHeight;
+  // Chat (never force-scroll down when user is scrolled up reading older messages)
   const sendChatMsg = () => {
     const inp = document.getElementById('chatInput');
     const txt = (inp ? inp.value : ui.chatDraft || '').trim();
@@ -8455,6 +8679,7 @@ function bindEvents() {
     const msgObj = { type: 'msg', sender: _g(me,'name') || 'Guest', teamId: _g(me,'teamId'), text: txt, time: nowTime(), ts: Date.now() };
     room.chat.push(msgObj);
     ui.chatDraft = '';
+    _forceChatScrollBottom = true;
     if (inp) { inp.value = ''; inp.blur(); }
     if (onlineDbUrl) pushCloudChatMsg(msgObj);
     broadcastRoom(); render();
@@ -8486,7 +8711,13 @@ function bindEvents() {
   const statsBtn = document.getElementById('openStatsBtn');
   if (statsBtn) statsBtn.onclick = openStatsModal;
   const tradeBtn = document.getElementById('openTradeBtn');
-  if (tradeBtn) tradeBtn.onclick = openTradeModal;
+  if (tradeBtn) tradeBtn.onclick = () => {
+    const me = getMyMember();
+    const myTid = _g(me,'teamId');
+    const hasPending = myTid && (room.trades || []).some(t => t.toTeamId === myTid && t.status === 'pending');
+    if (hasPending) tradeUi.tab = 'offers';
+    openTradeModal();
+  };
   const rulesBtn = document.getElementById('aucRulesBtn');
   if (rulesBtn) rulesBtn.onclick = openRulesModal;
   const soundBtn = document.getElementById('aucSoundBtn');
@@ -8568,9 +8799,9 @@ function bindEvents() {
   const h2hSwap = document.getElementById('h2hSwapBtn');
   if (h2hSwap) h2hSwap.onclick = () => { const tmp = ui.h2hA; ui.h2hA = ui.h2hB; ui.h2hB = tmp; render(); };
   const selA = document.getElementById('selH2HA');
-  if (selA) selA.onchange = (e) => { ui.h2hA = e.target.value; render(); };
+  if (selA) selA.onchange = (e) => { const v = e.target.value; if (v === ui.h2hB) ui.h2hB = ui.h2hA; ui.h2hA = v; render(); };
   const selB = document.getElementById('selH2HB');
-  if (selB) selB.onchange = (e) => { ui.h2hB = e.target.value; render(); };
+  if (selB) selB.onchange = (e) => { const v = e.target.value; if (v === ui.h2hA) ui.h2hA = ui.h2hB; ui.h2hB = v; render(); };
 }
 
 // Check query (?room=CODE&db=URL) or hash (#room=CODE) for invite links
